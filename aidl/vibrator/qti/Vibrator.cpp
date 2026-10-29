@@ -510,26 +510,34 @@ ndk::ScopedAStatus Vibrator::perform(Effect effect, EffectStrength es,
 
         switch (effect) {
             case Effect::CLICK:
-                playLengthMs = 25;
-                ret = ledVib.onWaveform(1, playLengthMs, (2500 * vmaxFactor) / 100);
+                playLengthMs = 14;
+                ret = ledVib.onWaveform(8, playLengthMs, (1600 * vmaxFactor) / 100);
                 break;
             case Effect::DOUBLE_CLICK:
-                playLengthMs = 120;
-                ledVib.onWaveform(1, 20, (2500 * vmaxFactor) / 100);
+                playLengthMs = 110;
+                ledVib.onWaveform(8, 14, (1600 * vmaxFactor) / 100);
                 usleep(80 * 1000);
-                ret = ledVib.onWaveform(1, 20, (2500 * vmaxFactor) / 100);
+                ret = ledVib.onWaveform(8, 14, (1600 * vmaxFactor) / 100);
                 break;
             case Effect::TICK:
                 playLengthMs = 15;
-                ret = ledVib.onWaveform(1, playLengthMs, (1400 * vmaxFactor) / 100);
-                break;
-            case Effect::HEAVY_CLICK:
-                playLengthMs = 35;
-                ret = ledVib.onWaveform(4, playLengthMs, (3000 * vmaxFactor) / 100);
+                ret = ledVib.onWaveform(7, playLengthMs, (1200 * vmaxFactor) / 100);
                 break;
             case Effect::TEXTURE_TICK:
                 playLengthMs = 10;
-                ret = ledVib.onWaveform(1, playLengthMs, (1000 * vmaxFactor) / 100);
+                ret = ledVib.onWaveform(7, playLengthMs, (1000 * vmaxFactor) / 100);
+                break;
+            case Effect::HEAVY_CLICK:
+                playLengthMs = 40;
+                ret = ledVib.onWaveform(6, playLengthMs, (1800 * vmaxFactor) / 100);
+                break;
+            case Effect::POP:
+                playLengthMs = 14;
+                ret = ledVib.onWaveform(9, playLengthMs, (1400 * vmaxFactor) / 100);
+                break;
+            case Effect::THUD:
+                playLengthMs = 25;
+                ret = ledVib.onWaveform(6, playLengthMs, (1600 * vmaxFactor) / 100);
                 break;
             default:
                 return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
@@ -564,7 +572,7 @@ ndk::ScopedAStatus Vibrator::perform(Effect effect, EffectStrength es,
 ndk::ScopedAStatus Vibrator::getSupportedEffects(std::vector<Effect>* _aidl_return) {
     if (ledVib.mDetected) {
         *_aidl_return = {Effect::CLICK, Effect::DOUBLE_CLICK, Effect::TICK, Effect::HEAVY_CLICK,
-                         Effect::TEXTURE_TICK};
+                         Effect::TEXTURE_TICK, Effect::POP, Effect::THUD};
     } else {
         *_aidl_return = {Effect::CLICK, Effect::DOUBLE_CLICK, Effect::TICK,
                          Effect::THUD,  Effect::POP,          Effect::HEAVY_CLICK};
