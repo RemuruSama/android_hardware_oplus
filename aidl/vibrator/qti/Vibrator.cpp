@@ -402,12 +402,22 @@ int LedVibratorDevice::on(int32_t timeoutMs) {
     return ret;
 }
 
-int LedVibratorDevice::onWaveform(int waveformIndex) {
+int LedVibratorDevice::onWaveform(int waveformIndex, int durationMs, int vmax) {
     int ret = 0;
     ret |= write_value(LED_DEVICE "/rtp", "0");
-    ret |= write_value(LED_DEVICE "/vmax", "1600");
+    ret |= write_value(LED_DEVICE "/vmax", vmax);
     ret |= write_value(LED_DEVICE "/waveform_index", waveformIndex);
-    ret |= write_value(LED_DEVICE "/brightness", "1");
+
+    if (access(LED_DEVICE "/oplus_duration", F_OK) == 0) {
+        ret |= write_value(LED_DEVICE "/oplus_duration", durationMs);
+        ret |= write_value(LED_DEVICE "/oplus_state", "1");
+        ret |= write_value(LED_DEVICE "/oplus_activate", "1");
+    } else {
+        ret |= write_value(LED_DEVICE "/duration", durationMs);
+        ret |= write_value(LED_DEVICE "/state", "1");
+        ret |= write_value(LED_DEVICE "/activate", "1");
+    }
+
     return ret;
 }
 
@@ -479,53 +489,53 @@ ndk::ScopedAStatus Vibrator::perform(Effect effect, EffectStrength es,
                                      const std::shared_ptr<IVibratorCallback>& callback,
                                      int32_t* _aidl_return) {
     long playLengthMs;
-    int ret;
+    int ret = 0;
 
-    ALOGD("Vibrator perform effect %d", effect);
+    ALOGD("Vibrator perform effect %d, strength %d", static_cast<int>(effect),
+          static_cast<int>(es));
 
     if (ledVib.mDetected) {
+        int vmaxFactor = 100;
+        switch (es) {
+            case EffectStrength::LIGHT:
+                vmaxFactor = 75;
+                break;
+            case EffectStrength::MEDIUM:
+                vmaxFactor = 100;
+                break;
+            case EffectStrength::STRONG:
+                vmaxFactor = 125;
+                break;
+        }
+
         switch (effect) {
             case Effect::CLICK:
-                ledVib.write_value(LED_DEVICE "/rtp", "0");
-                ledVib.write_value(LED_DEVICE "/vmax", "2500");
-                ledVib.write_value(LED_DEVICE "/waveform_index", "1");
-                ledVib.write_value(LED_DEVICE "/brightness", "1");
+                playLengthMs = 25;
+                ret = ledVib.onWaveform(1, playLengthMs, (2500 * vmaxFactor) / 100);
                 break;
             case Effect::DOUBLE_CLICK:
-                ledVib.write_value(LED_DEVICE "/rtp", "0");
-                ledVib.write_value(LED_DEVICE "/vmax", "2500");
-                ledVib.write_value(LED_DEVICE "/waveform_index", "1");
-                ledVib.write_value(LED_DEVICE "/brightness", "1");
-                usleep(100 * 1000);
-                ledVib.write_value(LED_DEVICE "/rtp", "0");
-                ledVib.write_value(LED_DEVICE "/vmax", "2500");
-                ledVib.write_value(LED_DEVICE "/waveform_index", "1");
-                ledVib.write_value(LED_DEVICE "/brightness", "1");
+                playLengthMs = 120;
+                ledVib.onWaveform(1, 20, (2500 * vmaxFactor) / 100);
+                usleep(80 * 1000);
+                ret = ledVib.onWaveform(1, 20, (2500 * vmaxFactor) / 100);
                 break;
             case Effect::TICK:
-                ledVib.write_value(LED_DEVICE "/rtp", "0");
-                ledVib.write_value(LED_DEVICE "/vmax", "1400");
-                ledVib.write_value(LED_DEVICE "/waveform_index", "1");
-                ledVib.write_value(LED_DEVICE "/brightness", "1");
+                playLengthMs = 15;
+                ret = ledVib.onWaveform(1, playLengthMs, (1400 * vmaxFactor) / 100);
                 break;
             case Effect::HEAVY_CLICK:
-                ledVib.write_value(LED_DEVICE "/rtp", "0");
-                ledVib.write_value(LED_DEVICE "/vmax", "2500");
-                ledVib.write_value(LED_DEVICE "/waveform_index", "4");
-                ledVib.write_value(LED_DEVICE "/brightness", "1");
+                playLengthMs = 35;
+                ret = ledVib.onWaveform(4, playLengthMs, (3000 * vmaxFactor) / 100);
                 break;
             case Effect::TEXTURE_TICK:
-                ledVib.write_value(LED_DEVICE "/rtp", "0");
-                ledVib.write_value(LED_DEVICE "/vmax", "60");
-                ledVib.write_value(LED_DEVICE "/waveform_index", "2");
-                ledVib.write_value(LED_DEVICE "/brightness", "1");
+                playLengthMs = 10;
+                ret = ledVib.onWaveform(1, playLengthMs, (1000 * vmaxFactor) / 100);
                 break;
             default:
                 return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
         }
 
-        // Return magic value for play length so that we won't end up calling on() / off()
-        playLengthMs = 150;
+        if (ret != 0) return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
     } else {
         if (effect < Effect::CLICK || effect > Effect::HEAVY_CLICK)
             return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));

@@ -59,7 +59,7 @@ class LedVibratorDevice {
   public:
     LedVibratorDevice();
     int on(int32_t timeoutMs);
-    int onWaveform(int waveformIndex);
+    int onWaveform(int waveformIndex, int durationMs = 25, int vmax = 2500);
     int off();
     bool mDetected;
     int write_value(const char* file, const char* value);
