@@ -332,12 +332,14 @@ LedVibratorDevice::LedVibratorDevice() {
 
     mDetected = false;
 
-    snprintf(devicename, sizeof(devicename), "%s/%s", LED_DEVICE, "activate");
+    // Detect device using brightness node which is standard for LED/Awinic vibrators
+    snprintf(devicename, sizeof(devicename), "%s/%s", LED_DEVICE, "brightness");
     fd = TEMP_FAILURE_RETRY(open(devicename, O_RDWR));
     if (fd < 0) {
         ALOGE("open %s failed, errno = %d", devicename, errno);
         return;
     }
+    close(fd);
 
     mDetected = true;
 }
@@ -352,10 +354,11 @@ int LedVibratorDevice::write_value(const char* file, const char* value) {
         return -errno;
     }
 
-    ret = TEMP_FAILURE_RETRY(write(fd, value, strlen(value) + 1));
+    size_t len = strlen(value);
+    ret = TEMP_FAILURE_RETRY(write(fd, value, len));
     if (ret == -1) {
         ret = -errno;
-    } else if (ret != strlen(value) + 1) {
+    } else if (ret != static_cast<ssize_t>(len)) {
         /* even though EAGAIN is an errno value that could be set
            by write() in some cases, none of them apply here.  So, this return
            value can be clearly identified when debugging and suggests the
@@ -385,9 +388,16 @@ int LedVibratorDevice::on(int32_t timeoutMs) {
         ret |= write_value(LED_DEVICE "/vmax", 1600);
     }
     ret |= write_value(LED_DEVICE "/waveform_index", 7);
-    ret |= write_value(LED_DEVICE "/duration", timeoutMs);
-    ret |= write_value(LED_DEVICE "/state", "1");
-    ret |= write_value(LED_DEVICE "/activate", "1");
+
+    if (access(LED_DEVICE "/oplus_duration", F_OK) == 0) {
+        ret |= write_value(LED_DEVICE "/oplus_duration", timeoutMs);
+        ret |= write_value(LED_DEVICE "/oplus_state", "1");
+        ret |= write_value(LED_DEVICE "/oplus_activate", "1");
+    } else {
+        ret |= write_value(LED_DEVICE "/duration", timeoutMs);
+        ret |= write_value(LED_DEVICE "/state", "1");
+        ret |= write_value(LED_DEVICE "/activate", "1");
+    }
 
     return ret;
 }
@@ -402,12 +412,11 @@ int LedVibratorDevice::onWaveform(int waveformIndex) {
 }
 
 int LedVibratorDevice::off() {
-    char file[PATH_MAX];
-    int ret;
-
-    snprintf(file, sizeof(file), "%s/%s", LED_DEVICE, "activate");
-    ret = write_value(file, "0");
-    return ret;
+    if (access(LED_DEVICE "/oplus_activate", F_OK) == 0) {
+        return write_value(LED_DEVICE "/oplus_activate", "0");
+    } else {
+        return write_value(LED_DEVICE "/activate", "0");
+    }
 }
 
 ndk::ScopedAStatus Vibrator::getCapabilities(int32_t* _aidl_return) {
