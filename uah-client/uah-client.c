@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#ifndef OMIT_PERFD_HOOKS
 int setRelatedSysInfo() {
     return 0;
 }
@@ -71,10 +72,14 @@ int Uah_fetch_dataset() {
     return 0;
 }
 
+#endif /* !OMIT_PERFD_HOOKS */
+
+/* Always retained for vendor.oplus.hardware.gameopt-service */
 int uahRuleCtl() {
     return 0;
 }
 
+#ifndef OMIT_PERFD_HOOKS
 int UahResourceInfo() {
     return 0;
 }
@@ -174,3 +179,4 @@ int urccResListeningRegister() {
 int urccResListeningUnRegister() {
     return 0;
 }
+#endif /* !OMIT_PERFD_HOOKS */

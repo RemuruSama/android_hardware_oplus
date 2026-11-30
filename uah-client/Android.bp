@@ -9,5 +9,9 @@ cc_library_shared {
     srcs: [
         "uah-client.c",
     ],
+    cflags: select(soong_config_variable("OPLUS_UAH_CLIENT", "OMIT_PERFD_HOOKS"), {
+        true: ["-DOMIT_PERFD_HOOKS"],
+        default: [],
+    }),
     compile_multilib: "64",
 }
