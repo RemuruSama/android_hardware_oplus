@@ -10,7 +10,8 @@ vendor.oplus.camera.           u:object_r:vendor_camera_prop:s0
 vendor.oppo.camera.            u:object_r:vendor_camera_prop:s0
 
 # Display
-vendor.dps.dump.composerpid    u:object_r:vendor_display_prop:s0
+ro.vendor.oplus.display.cwb.    u:object_r:vendor_cwb_prop:s0
+vendor.dps.dump.composerpid     u:object_r:vendor_display_prop:s0
 
 # Dolby Vision
 persist.vendor.dolbyv.    u:object_r:vendor_dolby_vision_prop:s0
