@@ -39,3 +39,24 @@ cc_library_shared {
     srcs: ["SensorsSscCustomFlag.cpp"],
     vendor: true,
 }
+
+cc_library_shared {
+    name: "sensors.ssc_oplus",
+    defaults: ["hidl_defaults"],
+    srcs: ["OplusSscWrapper.cpp"],
+    shared_libs: [
+        "android.hardware.sensors@1.0",
+        "android.hardware.sensors@2.0",
+        "android.hardware.sensors@2.0-ScopedWakelock",
+        "android.hardware.sensors@2.1",
+        "libbase",
+        "libhidlbase",
+        "liblog",
+        "libutils",
+        "vendor.oplus.hardware.cwb@1.0",
+    ],
+    static_libs: [
+        "android.hardware.sensors@2.X-multihal",
+    ],
+    vendor: true,
+}
