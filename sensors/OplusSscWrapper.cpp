@@ -15,6 +15,7 @@
 #include <vendor/oplus/hardware/cwb/1.0/ICwbService.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -59,6 +60,10 @@ constexpr int64_t kCwbRefreshIntervalNs = 60000000LL;  // 60 ms
 constexpr int64_t kCwbFallbackMaxNs = 3000000000LL;    // 3 s fallback on transient CWB error
 constexpr int64_t kCwbErrorBackoffNs = 100000000LL;    // 100 ms
 constexpr int64_t kCwbSyncWaitMs = 85;                 // Max wait for fresh CWB sample
+constexpr size_t kMaxGridCells = 40;
+constexpr float kCwbLutGamma = 2.20f;
+constexpr float kContrastHetGain = 0.85f;
+constexpr float kContrastHetScale = 140.0f;
 
 struct ChannelPoly {
     float maxVal;
@@ -123,23 +128,38 @@ struct RgbKnotLeakModel {
     size_t knotCount;
 };
 
+struct SpatialGrid {
+    int32_t left;
+    int32_t top;
+    int32_t cellW;
+    int32_t cellH;
+    size_t cols;
+    size_t rows;
+    const float* weights;
+};
+
 struct FusionProfile {
     const PolyLeakModel* polyModel;
     const RgbKnotLeakModel* knotModel;
     CwbRect roi;
+    const SpatialGrid* grid;
 };
 
 // Empirical optical leakage knots for STK2600 (project 23683, BOE AB727).
 // Captures measured channel weights, drive-level gamma shift, pairwise/3-way OLED current droop,
-// and monotone PCHIP white-emission tangents across panel0-backlight [25..3514].
+// and monotone PCHIP white-emission tangents across panel0-backlight [8..3514].
 constexpr RgbLeakKnot kStk2600Knots[] = {
-        {25.0f, 32.0f, 0.059645f, 0.15625f, 0.53125f, 0.09375f, 1.4925f, 0.1400f, -0.21875f,
+        {8.0f, 31.80f, 0.025000f, 0.15625f, 0.53125f, 0.09375f, 1.4925f, 0.1400f, -0.21875f,
          0.00000f, 0.00000f, 0.00000f},
-        {58.0f, 34.0f, 0.061543f, 0.17647f, 0.55147f, 0.08824f, 1.4278f, 0.1400f, -0.19118f,
+        {15.0f, 32.00f, 0.040000f, 0.15625f, 0.53125f, 0.09375f, 1.4925f, 0.1400f, -0.21875f,
+         0.00000f, 0.00000f, 0.00000f},
+        {25.0f, 32.55f, 0.062000f, 0.15625f, 0.53125f, 0.09375f, 1.4925f, 0.1400f, -0.21875f,
+         0.00000f, 0.00000f, 0.00000f},
+        {58.0f, 34.95f, 0.069000f, 0.17647f, 0.55147f, 0.08824f, 1.4278f, 0.1400f, -0.19118f,
          0.01471f, 0.00000f, 0.00000f},
-        {90.0f, 36.0f, 0.069744f, 0.19444f, 0.55556f, 0.08333f, 1.4497f, 0.1400f, -0.16667f,
+        {90.0f, 37.00f, 0.072000f, 0.19444f, 0.55556f, 0.08333f, 1.4497f, 0.1400f, -0.16667f,
          0.00000f, 0.00000f, 0.00000f},
-        {254.0f, 50.0f, 0.097142f, 0.18002f, 0.56001f, 0.10001f, 1.5263f, 0.1091f, -0.15996f,
+        {254.0f, 50.95f, 0.097142f, 0.18002f, 0.56001f, 0.10001f, 1.5263f, 0.1091f, -0.15996f,
          0.02004f, -0.01996f, 0.00023f},
         {397.0f, 66.0f, 0.143361f, 0.19697f, 0.54256f, 0.10606f, 1.5707f, 0.1281f, -0.14215f,
          -0.00578f, -0.01079f, -0.00721f},
@@ -180,12 +200,33 @@ constexpr RgbKnotLeakModel kStk2600LeakModel = {
         .knotCount = sizeof(kStk2600Knots) / sizeof(kStk2600Knots[0]),
 };
 
-// Uses a 72x56 ROI centered over the sensor (791, 47) so status-bar icon shifts on dark UIs
-// cancel out across ~2 icon pitches while staying inside the light-theme header luminance band.
+// Empirically measured 2D optical aperture PSF weights over 8x5 sub-cells (10x12 px each)
+// spanning [754, 17, 834, 77] around the photodiode centroid (793.2, 46.2). Using an 8x5 grid
+// eliminates NotificationShade top-padding dilution, aligns column width (10px) across CWB's 3x3
+// sampling phase, and prevents single-ROI averaging artifacts on high-contrast status-bar UIs.
+constexpr float kStk2600GridWeights[kMaxGridCells] = {
+        0.000170f, 0.000830f, 0.005633f, 0.014521f, 0.014109f, 0.005152f, 0.000727f, 0.000165f,
+        0.000370f, 0.005735f, 0.037836f, 0.086587f, 0.084536f, 0.034883f, 0.004937f, 0.000323f,
+        0.000599f, 0.010764f, 0.066401f, 0.139920f, 0.137159f, 0.061519f, 0.009286f, 0.000504f,
+        0.000354f, 0.005365f, 0.035596f, 0.081997f, 0.080032f, 0.032803f, 0.004618f, 0.000310f,
+        0.000167f, 0.000736f, 0.004924f, 0.012742f, 0.012378f, 0.004503f, 0.000647f, 0.000162f,
+};
+
+constexpr SpatialGrid kStk2600Grid = {
+        .left = 754,
+        .top = 17,
+        .cellW = 10,
+        .cellH = 12,
+        .cols = 8,
+        .rows = 5,
+        .weights = kStk2600GridWeights,
+};
+
 constexpr FusionProfile kStk2600Profile = {
         .polyModel = nullptr,
         .knotModel = &kStk2600LeakModel,
-        .roi = {755, 19, 827, 75},
+        .roi = {754, 17, 834, 77},
+        .grid = &kStk2600Grid,
 };
 
 // Calibration profile for project 23683 TCS3701 variant from stock oplus_fusion_light_args*.xml
@@ -221,6 +262,7 @@ constexpr FusionProfile kTcs3701Profile = {
         .polyModel = &kTcs3701LeakModel,
         .knotModel = nullptr,
         .roi = {774, 30, 808, 64},
+        .grid = nullptr,
 };
 
 float lerp(float a, float b, float t) {
@@ -274,17 +316,15 @@ float evalPchipSegment(const RgbLeakKnot& lo, const RgbLeakKnot& hi, float bl) {
            h11 * h * hi.whiteSlope;
 }
 
-float evalKnotLeakLux(const RgbKnotLeakModel& model, int32_t blLevel, uint8_t r, uint8_t g,
-                      uint8_t b) {
-    if (model.knotCount == 0 || (r == 0 && g == 0 && b == 0)) {
-        return 0.0f;
+bool interpolateKnot(const RgbKnotLeakModel& model, int32_t blLevel, RgbLeakKnot& interp) {
+    if (model.knotCount == 0) {
+        return false;
     }
 
     const float bl = static_cast<float>(blLevel);
     const RgbLeakKnot& first = model.knots[0];
     const RgbLeakKnot& last = model.knots[model.knotCount - 1];
 
-    RgbLeakKnot interp{};
     if (bl <= first.bl) {
         interp = first;
         interp.whiteLux = std::max(0.0f, first.whiteLux + first.whiteSlope * (bl - first.bl));
@@ -299,7 +339,9 @@ float evalKnotLeakLux(const RgbKnotLeakModel& model, int32_t blLevel, uint8_t r,
         const RgbLeakKnot& lo = model.knots[idx];
         const RgbLeakKnot& hi = model.knots[idx + 1];
         const float u = (bl - lo.bl) / (hi.bl - lo.bl);
+        interp.bl = bl;
         interp.whiteLux = evalPchipSegment(lo, hi, bl);
+        interp.whiteSlope = 0.0f;
         interp.weightR = lerp(lo.weightR, hi.weightR, u);
         interp.weightG = lerp(lo.weightG, hi.weightG, u);
         interp.weightB = lerp(lo.weightB, hi.weightB, u);
@@ -310,8 +352,12 @@ float evalKnotLeakLux(const RgbKnotLeakModel& model, int32_t blLevel, uint8_t r,
         interp.crossRB = lerp(lo.crossRB, hi.crossRB, u);
         interp.crossRGB = lerp(lo.crossRGB, hi.crossRGB, u);
     }
+    return interp.whiteLux > 0.0f;
+}
 
-    if (interp.whiteLux <= 0.0f) {
+float evalInterpolatedKnotLux(const RgbKnotLeakModel& model, const RgbLeakKnot& interp, uint8_t r,
+                              uint8_t g, uint8_t b, float het) {
+    if (r == 0 && g == 0 && b == 0) {
         return 0.0f;
     }
 
@@ -320,9 +366,17 @@ float evalKnotLeakLux(const RgbKnotLeakModel& model, int32_t blLevel, uint8_t r,
             crossOut = 0.0f;
             return 0.0f;
         }
-        const float x = static_cast<float>(val) / cal;
+        const float x = std::min(1.0f, static_cast<float>(val) / cal);
         crossOut = std::pow(x, model.crossGamma);
-        return interp.linearMix * x + (1.0f - interp.linearMix) * std::pow(x, interp.gamma);
+        const float fSolid =
+                interp.linearMix * x + (1.0f - interp.linearMix) * std::pow(x, interp.gamma);
+        if (het <= 0.0f) {
+            return fSolid;
+        }
+        // CWB averages pixels via a ~2.20 gamma LUT, so mixed black+bright cells carry less linear
+        // emission than an equivalent solid gray color at low/mid drive gamma.
+        const float fLut = std::pow(x, kCwbLutGamma);
+        return lerp(fSolid, fLut, het);
     };
 
     float xr = 0.0f;
@@ -339,15 +393,88 @@ float evalKnotLeakLux(const RgbKnotLeakModel& model, int32_t blLevel, uint8_t r,
     return std::max(0.0f, interp.whiteLux * rel);
 }
 
-float computeLeakLux(const FusionProfile& prof, int32_t blLevel, uint8_t r, uint8_t g, uint8_t b) {
-    if (blLevel <= 0) {
+std::vector<CwbRect> buildProfileRects(const FusionProfile& prof) {
+    if (prof.grid == nullptr) {
+        return {prof.roi};
+    }
+    const SpatialGrid& g = *prof.grid;
+    std::vector<CwbRect> rects;
+    rects.reserve(g.rows * g.cols);
+    for (size_t iy = 0; iy < g.rows; ++iy) {
+        const int32_t top = g.top + static_cast<int32_t>(iy) * g.cellH;
+        const int32_t bottom = top + g.cellH;
+        for (size_t ix = 0; ix < g.cols; ++ix) {
+            const int32_t left = g.left + static_cast<int32_t>(ix) * g.cellW;
+            rects.push_back({left, top, left + g.cellW, bottom});
+        }
+    }
+    return rects;
+}
+
+float computeProfileLeakLux(const FusionProfile& prof, int32_t blLevel, const Rgb* cells,
+                            size_t count) {
+    if (blLevel <= 0 || cells == nullptr || count == 0) {
         return 0.0f;
     }
+
+    if (prof.grid != nullptr && prof.knotModel != nullptr &&
+        count == prof.grid->rows * prof.grid->cols) {
+        RgbLeakKnot interp{};
+        if (!interpolateKnot(*prof.knotModel, blLevel, interp)) {
+            return 0.0f;
+        }
+        const SpatialGrid& grid = *prof.grid;
+        float totalLux = 0.0f;
+        for (size_t iy = 0; iy < grid.rows; ++iy) {
+            for (size_t ix = 0; ix < grid.cols; ++ix) {
+                const size_t idx = iy * grid.cols + ix;
+                const Rgb& c = cells[idx];
+                int32_t maxDiff = 0;
+                const int32_t g0 = c[1];
+                if (iy > 0) {
+                    maxDiff = std::max(
+                            maxDiff,
+                            std::abs(static_cast<int32_t>(cells[(iy - 1) * grid.cols + ix][1]) -
+                                     g0));
+                }
+                if (iy + 1 < grid.rows) {
+                    maxDiff = std::max(
+                            maxDiff,
+                            std::abs(static_cast<int32_t>(cells[(iy + 1) * grid.cols + ix][1]) -
+                                     g0));
+                }
+                if (ix > 0) {
+                    maxDiff = std::max(
+                            maxDiff,
+                            std::abs(static_cast<int32_t>(cells[iy * grid.cols + (ix - 1)][1]) -
+                                     g0));
+                }
+                if (ix + 1 < grid.cols) {
+                    maxDiff = std::max(
+                            maxDiff,
+                            std::abs(static_cast<int32_t>(cells[iy * grid.cols + (ix + 1)][1]) -
+                                     g0));
+                }
+                const float het = kContrastHetGain *
+                                  std::min(1.0f, static_cast<float>(maxDiff) / kContrastHetScale);
+                totalLux += grid.weights[idx] *
+                            evalInterpolatedKnotLux(*prof.knotModel, interp, c[0], c[1], c[2], het);
+            }
+        }
+        return totalLux;
+    }
+
+    const Rgb& single = cells[0];
     if (prof.knotModel != nullptr) {
-        return evalKnotLeakLux(*prof.knotModel, blLevel, r, g, b);
+        RgbLeakKnot interp{};
+        if (!interpolateKnot(*prof.knotModel, blLevel, interp)) {
+            return 0.0f;
+        }
+        return evalInterpolatedKnotLux(*prof.knotModel, interp, single[0], single[1], single[2],
+                                       0.0f);
     }
     if (prof.polyModel != nullptr) {
-        return evalPolyLeakLux(*prof.polyModel, blLevel, r, g, b);
+        return evalPolyLeakLux(*prof.polyModel, blLevel, single[0], single[1], single[2]);
     }
     return 0.0f;
 }
@@ -773,9 +900,7 @@ class OplusSscSubHal : public ISensorsSubHal {
             std::lock_guard<std::mutex> cacheLock(mRgbMutex);
             mRgbCacheValid = false;
             mRgbCacheMaybeValid.store(false, std::memory_order_release);
-            mRgbR = 0;
-            mRgbG = 0;
-            mRgbB = 0;
+            mRgbCount = 0;
             mRgbTimestampNs = 0;
             if (clearError) {
                 mLastCwbErrorNs = 0;
@@ -931,20 +1056,21 @@ class OplusSscSubHal : public ISensorsSubHal {
             return 0.0f;
         }
 
-        uint8_t r = 0;
-        uint8_t g = 0;
-        uint8_t b = 0;
+        const size_t expectedCount =
+                (profile->grid != nullptr) ? (profile->grid->rows * profile->grid->cols) : 1;
+        std::array<Rgb, kMaxGridCells> cells{};
+        size_t cellCount = 0;
         bool rgbOk = false;
         bool needSyncWait = false;
         uint64_t waitStartSeq = 0;
         const int64_t nowNs = ::android::elapsedRealtimeNano();
         auto readCachedRgbLocked = [&](int64_t tsNs, int64_t maxAgeNs) {
-            if (!mRgbCacheValid || (tsNs - mRgbTimestampNs) > maxAgeNs) {
+            if (!mRgbCacheValid || mRgbCount != expectedCount || mRgbCount > kMaxGridCells ||
+                (tsNs - mRgbTimestampNs) > maxAgeNs) {
                 return false;
             }
-            r = mRgbR;
-            g = mRgbG;
-            b = mRgbB;
+            cellCount = mRgbCount;
+            std::copy_n(mRgbCells.begin(), cellCount, cells.begin());
             return true;
         };
 
@@ -983,15 +1109,19 @@ class OplusSscSubHal : public ISensorsSubHal {
             invalidateRgbCache(false);
             return 0.0f;
         }
-        return (rgbOk && blLevel > 0) ? computeLeakLux(*profile, blLevel, r, g, b) : 0.0f;
+        return (rgbOk && blLevel > 0)
+                       ? computeProfileLeakLux(*profile, blLevel, cells.data(), cellCount)
+                       : 0.0f;
     }
 
     void cwbWorkerLoop() {
         sp<ICwbService> cwbService;
         bool cwbEnabled = false;
+        const FusionProfile* cachedProfile = nullptr;
+        std::vector<CwbRect> cachedRects;
 
         while (true) {
-            CwbRect roi = kStk2600Profile.roi;
+            const FusionProfile* prof = &kStk2600Profile;
             {
                 std::unique_lock<std::mutex> lock(mWorkerMutex);
                 mWorkerCv.wait(lock,
@@ -1005,13 +1135,22 @@ class OplusSscSubHal : public ISensorsSubHal {
             {
                 std::lock_guard<std::mutex> stateLock(mStateMutex);
                 if (mProfile != nullptr) {
-                    roi = mProfile->roi;
+                    prof = mProfile;
                 }
             }
 
             const int32_t blLevel = mBacklightReader.read();
             if (blLevel <= 0) {
                 invalidateRgbCache(false);
+                continue;
+            }
+
+            if (prof != cachedProfile) {
+                cachedRects = buildProfileRects(*prof);
+                cachedProfile = prof;
+            }
+            if (cachedRects.empty() || cachedRects.size() > kMaxGridCells) {
+                recordRgbError(::android::elapsedRealtimeNano());
                 continue;
             }
 
@@ -1035,11 +1174,25 @@ class OplusSscSubHal : public ISensorsSubHal {
             }
 
             Error cwbErr = Error::RESOUCE_BUSY;
-            Rgb rgb{};
-            auto ret = cwbService->getRGBValue(roi, [&](Error err, const Rgb& outRgb) {
-                cwbErr = err;
-                rgb = outRgb;
-            });
+            std::array<Rgb, kMaxGridCells> fetchedCells{};
+            size_t fetchedCount = 0;
+            Return<void> ret(android::hardware::Status::ok());
+            if (cachedRects.size() == 1) {
+                ret = cwbService->getRGBValue(cachedRects[0], [&](Error err, const Rgb& outRgb) {
+                    cwbErr = err;
+                    fetchedCells[0] = outRgb;
+                    fetchedCount = 1;
+                });
+            } else {
+                ret = cwbService->getRGBValues(
+                        cachedRects, [&](Error err, const hidl_vec<Rgb>& outRgbs) {
+                            cwbErr = err;
+                            if (err == Error::NONE && outRgbs.size() == cachedRects.size()) {
+                                fetchedCount = outRgbs.size();
+                                std::copy_n(outRgbs.begin(), fetchedCount, fetchedCells.begin());
+                            }
+                        });
+            }
 
             if (!ret.isOk()) {
                 cwbService = nullptr;
@@ -1049,12 +1202,11 @@ class OplusSscSubHal : public ISensorsSubHal {
             }
 
             const int64_t nowNs = ::android::elapsedRealtimeNano();
-            if (cwbErr == Error::NONE) {
+            if (cwbErr == Error::NONE && fetchedCount == cachedRects.size()) {
                 {
                     std::lock_guard<std::mutex> cacheLock(mRgbMutex);
-                    mRgbR = rgb[0];
-                    mRgbG = rgb[1];
-                    mRgbB = rgb[2];
+                    std::copy_n(fetchedCells.begin(), fetchedCount, mRgbCells.begin());
+                    mRgbCount = fetchedCount;
                     mRgbTimestampNs = nowNs;
                     mRgbCacheValid = true;
                     mRgbCacheMaybeValid.store(true, std::memory_order_release);
@@ -1090,9 +1242,8 @@ class OplusSscSubHal : public ISensorsSubHal {
     std::condition_variable mRgbCv;
     std::atomic<bool> mRgbCacheMaybeValid{false};
     bool mRgbCacheValid = false;
-    uint8_t mRgbR = 0;
-    uint8_t mRgbG = 0;
-    uint8_t mRgbB = 0;
+    std::array<Rgb, kMaxGridCells> mRgbCells{};
+    size_t mRgbCount = 0;
     int64_t mRgbTimestampNs = 0;
     int64_t mLastCwbErrorNs = 0;
     uint64_t mRgbAttemptSeq = 0;
