@@ -155,7 +155,7 @@ constexpr RgbLeakKnot kStk2600Knots[] = {
          0.00000f, 0.00000f, 0.00000f},
         {25.0f, 32.55f, 0.062000f, 0.15625f, 0.53125f, 0.09375f, 1.4925f, 0.1400f, -0.21875f,
          0.00000f, 0.00000f, 0.00000f},
-        {58.0f, 34.95f, 0.069000f, 0.17647f, 0.55147f, 0.08824f, 1.4278f, 0.1400f, -0.19118f,
+        {58.0f, 34.95f, 0.069000f, 0.17647f, 0.55882f, 0.08824f, 1.4278f, 0.1400f, -0.19118f,
          0.01471f, 0.00000f, 0.00000f},
         {90.0f, 37.00f, 0.072000f, 0.19444f, 0.55556f, 0.08333f, 1.4497f, 0.1400f, -0.16667f,
          0.00000f, 0.00000f, 0.00000f},
@@ -425,35 +425,34 @@ float computeProfileLeakLux(const FusionProfile& prof, int32_t blLevel, const Rg
         }
         const SpatialGrid& grid = *prof.grid;
         float totalLux = 0.0f;
+        auto channelMaxDiff = [](const Rgb& a, const Rgb& b) {
+            int32_t diff = 0;
+            for (size_t ch = 0; ch < 3; ++ch) {
+                diff = std::max(
+                        diff, std::abs(static_cast<int32_t>(a[ch]) - static_cast<int32_t>(b[ch])));
+            }
+            return diff;
+        };
+
         for (size_t iy = 0; iy < grid.rows; ++iy) {
             for (size_t ix = 0; ix < grid.cols; ++ix) {
                 const size_t idx = iy * grid.cols + ix;
                 const Rgb& c = cells[idx];
                 int32_t maxDiff = 0;
-                const int32_t g0 = c[1];
+                auto updateDiff = [&](size_t ny, size_t nx) {
+                    maxDiff = std::max(maxDiff, channelMaxDiff(c, cells[ny * grid.cols + nx]));
+                };
                 if (iy > 0) {
-                    maxDiff = std::max(
-                            maxDiff,
-                            std::abs(static_cast<int32_t>(cells[(iy - 1) * grid.cols + ix][1]) -
-                                     g0));
+                    updateDiff(iy - 1, ix);
                 }
                 if (iy + 1 < grid.rows) {
-                    maxDiff = std::max(
-                            maxDiff,
-                            std::abs(static_cast<int32_t>(cells[(iy + 1) * grid.cols + ix][1]) -
-                                     g0));
+                    updateDiff(iy + 1, ix);
                 }
                 if (ix > 0) {
-                    maxDiff = std::max(
-                            maxDiff,
-                            std::abs(static_cast<int32_t>(cells[iy * grid.cols + (ix - 1)][1]) -
-                                     g0));
+                    updateDiff(iy, ix - 1);
                 }
                 if (ix + 1 < grid.cols) {
-                    maxDiff = std::max(
-                            maxDiff,
-                            std::abs(static_cast<int32_t>(cells[iy * grid.cols + (ix + 1)][1]) -
-                                     g0));
+                    updateDiff(iy, ix + 1);
                 }
                 const float het = kContrastHetGain *
                                   std::min(1.0f, static_cast<float>(maxDiff) / kContrastHetScale);
@@ -813,15 +812,28 @@ class OplusSscSubHal : public ISensorsSubHal {
 
   private:
     void setWorkerActive(bool active, bool pollNow) {
+        bool needWake = false;
         {
             std::lock_guard<std::mutex> lock(mWorkerMutex);
             mWorkerActive = active;
             mWorkerRunnableAtomic.store(active && !mStopWorker, std::memory_order_release);
-            if (pollNow) {
-                mPollRequested = true;
+            if (active) {
+                mDisableRequested = false;
+                if (pollNow) {
+                    mPollRequested = true;
+                    needWake = true;
+                }
+            } else {
+                mPollRequested = false;
+                if (mCwbEnabledAtomic.load(std::memory_order_acquire)) {
+                    mDisableRequested = true;
+                    needWake = true;
+                }
             }
         }
-        mWorkerCv.notify_one();
+        if (needWake) {
+            mWorkerCv.notify_one();
+        }
         if (!active) {
             mRgbCv.notify_all();
         }
@@ -833,6 +845,7 @@ class OplusSscSubHal : public ISensorsSubHal {
             std::lock_guard<std::mutex> lock(mWorkerMutex);
             active = mWorkerActive && !mStopWorker;
             if (active) {
+                mDisableRequested = false;
                 mPollRequested = true;
             }
         }
@@ -840,6 +853,15 @@ class OplusSscSubHal : public ISensorsSubHal {
             mWorkerCv.notify_one();
         }
         return active;
+    }
+
+    void requestWorkerDisable() {
+        {
+            std::lock_guard<std::mutex> lock(mWorkerMutex);
+            mPollRequested = false;
+            mDisableRequested = true;
+        }
+        mWorkerCv.notify_one();
     }
     class CallbackProxy : public IHalProxyCallback {
       public:
@@ -1047,11 +1069,20 @@ class OplusSscSubHal : public ISensorsSubHal {
         }
     }
 
+    void handleZeroBacklight() {
+        if (mRgbCacheMaybeValid.load(std::memory_order_acquire)) {
+            invalidateRgbCache(false);
+        }
+        if (mCwbEnabledAtomic.load(std::memory_order_acquire)) {
+            requestWorkerDisable();
+        }
+    }
+
     float samplePanelLeakLux(const FusionProfile* profile) {
         int32_t blLevel = mBacklightReader.read();
         if (blLevel <= 0 || profile == nullptr) {
-            if (blLevel == 0 && mRgbCacheMaybeValid.load(std::memory_order_acquire)) {
-                invalidateRgbCache(false);
+            if (blLevel == 0) {
+                handleZeroBacklight();
             }
             return 0.0f;
         }
@@ -1105,13 +1136,27 @@ class OplusSscSubHal : public ISensorsSubHal {
             }
         }
 
-        if (blLevel == 0 && mRgbCacheMaybeValid.load(std::memory_order_acquire)) {
-            invalidateRgbCache(false);
+        if (blLevel == 0) {
+            handleZeroBacklight();
             return 0.0f;
         }
         return (rgbOk && blLevel > 0)
                        ? computeProfileLeakLux(*profile, blLevel, cells.data(), cellCount)
                        : 0.0f;
+    }
+
+    void disableCwbIfNeeded(sp<ICwbService>& cwbService, bool& cwbEnabled) {
+        if (!cwbEnabled) {
+            return;
+        }
+        if (cwbService != nullptr) {
+            auto disableRet = cwbService->disable();
+            if (!disableRet.isOk()) {
+                cwbService = nullptr;
+            }
+        }
+        cwbEnabled = false;
+        mCwbEnabledAtomic.store(false, std::memory_order_release);
     }
 
     void cwbWorkerLoop() {
@@ -1122,14 +1167,23 @@ class OplusSscSubHal : public ISensorsSubHal {
 
         while (true) {
             const FusionProfile* prof = &kStk2600Profile;
+            bool doDisable = false;
             {
                 std::unique_lock<std::mutex> lock(mWorkerMutex);
-                mWorkerCv.wait(lock,
-                               [&] { return mStopWorker || (mWorkerActive && mPollRequested); });
+                mWorkerCv.wait(lock, [&] {
+                    return mStopWorker || mDisableRequested || (mWorkerActive && mPollRequested);
+                });
                 if (mStopWorker) {
                     break;
                 }
+                doDisable = mDisableRequested || !mWorkerActive;
+                mDisableRequested = false;
                 mPollRequested = false;
+            }
+            if (doDisable) {
+                disableCwbIfNeeded(cwbService, cwbEnabled);
+                invalidateRgbCache(false);
+                continue;
             }
 
             {
@@ -1141,6 +1195,9 @@ class OplusSscSubHal : public ISensorsSubHal {
 
             const int32_t blLevel = mBacklightReader.read();
             if (blLevel <= 0) {
+                if (blLevel == 0) {
+                    disableCwbIfNeeded(cwbService, cwbEnabled);
+                }
                 invalidateRgbCache(false);
                 continue;
             }
@@ -1157,6 +1214,7 @@ class OplusSscSubHal : public ISensorsSubHal {
             if (cwbService == nullptr) {
                 cwbService = ICwbService::tryGetService();
                 cwbEnabled = false;
+                mCwbEnabledAtomic.store(false, std::memory_order_release);
                 if (cwbService == nullptr) {
                     recordRgbError(::android::elapsedRealtimeNano());
                     continue;
@@ -1171,6 +1229,20 @@ class OplusSscSubHal : public ISensorsSubHal {
                     continue;
                 }
                 cwbEnabled = true;
+                mCwbEnabledAtomic.store(true, std::memory_order_release);
+                bool stillActive = false;
+                {
+                    std::lock_guard<std::mutex> lock(mWorkerMutex);
+                    stillActive = mWorkerActive && !mStopWorker && !mDisableRequested;
+                    if (!stillActive) {
+                        mDisableRequested = false;
+                    }
+                }
+                if (!stillActive) {
+                    disableCwbIfNeeded(cwbService, cwbEnabled);
+                    invalidateRgbCache(false);
+                    continue;
+                }
             }
 
             Error cwbErr = Error::RESOUCE_BUSY;
@@ -1197,6 +1269,7 @@ class OplusSscSubHal : public ISensorsSubHal {
             if (!ret.isOk()) {
                 cwbService = nullptr;
                 cwbEnabled = false;
+                mCwbEnabledAtomic.store(false, std::memory_order_release);
                 recordRgbError(::android::elapsedRealtimeNano());
                 continue;
             }
@@ -1218,6 +1291,7 @@ class OplusSscSubHal : public ISensorsSubHal {
                 recordRgbError(nowNs);
             }
         }
+        disableCwbIfNeeded(cwbService, cwbEnabled);
     }
 
     ISensorsSubHal* mImpl;
@@ -1251,9 +1325,11 @@ class OplusSscSubHal : public ISensorsSubHal {
     std::mutex mWorkerMutex;
     std::condition_variable mWorkerCv;
     std::atomic<bool> mWorkerRunnableAtomic{false};
+    std::atomic<bool> mCwbEnabledAtomic{false};
     bool mStopWorker = false;
     bool mWorkerActive = false;
     bool mPollRequested = false;
+    bool mDisableRequested = false;
     std::thread mWorkerThread;
 };
 
