@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
@@ -54,9 +55,10 @@ constexpr char kSscSubHalLib[] = "sensors.ssc.so";
 constexpr char kBacklightPath[] = "/sys/class/backlight/panel0-backlight/brightness";
 constexpr char kWiseLightType[] = "qti.sensor.wise_light";
 constexpr int32_t kWiseLightTypeId = 33171103;
-constexpr int64_t kCwbRefreshIntervalNs = 180000000LL;  // 180 ms
-constexpr int64_t kCwbCacheStaleNs = 500000000LL;       // 500 ms
-constexpr int64_t kCwbErrorBackoffNs = 500000000LL;     // 500 ms
+constexpr int64_t kCwbRefreshIntervalNs = 60000000LL;  // 60 ms
+constexpr int64_t kCwbFallbackMaxNs = 3000000000LL;    // 3 s fallback on transient CWB error
+constexpr int64_t kCwbErrorBackoffNs = 100000000LL;    // 100 ms
+constexpr int64_t kCwbSyncWaitMs = 85;                 // Max wait for fresh CWB sample
 
 struct ChannelPoly {
     float maxVal;
@@ -67,7 +69,7 @@ struct ChannelPoly {
     float del;
 };
 
-struct FusionProfile {
+struct PolyColorModel {
     ChannelPoly r;
     ChannelPoly g;
     ChannelPoly b;
@@ -75,107 +77,279 @@ struct FusionProfile {
     float grayR;
     float grayG;
     float grayB;
-    float pwmSep1;
-    float pwmSep2;
-    float pwmSep3;
-    float pwmP1;
-    float pwmP2;
-    float pwmP3;
-    float pwmP4;
-    float pwmP5;
-    float pwmP6;
-    float pwmP7;
-    float pwmP8;
-    float pwmP9;
+};
+
+struct PwmCurve {
+    float sep1;
+    float sep2;
+    float sep3;
+    float p1;
+    float p2;
+    float p3;
+    float p4;
+    float p5;
+    float p6;
+    float p7;
+    float p8;
+    float p9;
+};
+
+struct PolyLeakModel {
+    PolyColorModel color;
+    PwmCurve pwm;
+};
+
+struct RgbLeakKnot {
+    float bl;
+    float whiteLux;
+    float whiteSlope;
+    float weightR;
+    float weightG;
+    float weightB;
+    float gamma;
+    float linearMix;
+    float crossRG;
+    float crossGB;
+    float crossRB;
+    float crossRGB;
+};
+
+struct RgbKnotLeakModel {
+    float calR;
+    float calG;
+    float calB;
+    float crossGamma;
+    const RgbLeakKnot* knots;
+    size_t knotCount;
+};
+
+struct FusionProfile {
+    const PolyLeakModel* polyModel;
+    const RgbKnotLeakModel* knotModel;
     CwbRect roi;
 };
 
-// Calibration profiles for project 23683 from stock oplus_fusion_light_args*.xml
+// Empirical optical leakage knots for STK2600 (project 23683, BOE AB727).
+// Captures measured channel weights, drive-level gamma shift, pairwise/3-way OLED current droop,
+// and monotone PCHIP white-emission tangents across panel0-backlight [25..3514].
+constexpr RgbLeakKnot kStk2600Knots[] = {
+        {25.0f, 32.0f, 0.059645f, 0.15625f, 0.53125f, 0.09375f, 1.4925f, 0.1400f, -0.21875f,
+         0.00000f, 0.00000f, 0.00000f},
+        {58.0f, 34.0f, 0.061543f, 0.17647f, 0.55147f, 0.08824f, 1.4278f, 0.1400f, -0.19118f,
+         0.01471f, 0.00000f, 0.00000f},
+        {90.0f, 36.0f, 0.069744f, 0.19444f, 0.55556f, 0.08333f, 1.4497f, 0.1400f, -0.16667f,
+         0.00000f, 0.00000f, 0.00000f},
+        {254.0f, 50.0f, 0.097142f, 0.18002f, 0.56001f, 0.10001f, 1.5263f, 0.1091f, -0.15996f,
+         0.02004f, -0.01996f, 0.00023f},
+        {397.0f, 66.0f, 0.143361f, 0.19697f, 0.54256f, 0.10606f, 1.5707f, 0.1281f, -0.14215f,
+         -0.00578f, -0.01079f, -0.00721f},
+        {581.0f, 104.0f, 0.265557f, 0.22109f, 0.53840f, 0.11533f, 1.7005f, 0.1000f, -0.11561f,
+         -0.00983f, -0.00022f, -0.00082f},
+        {764.0f, 172.0f, 0.391526f, 0.23837f, 0.54654f, 0.12791f, 1.8324f, 0.1174f, -0.08134f,
+         0.00587f, 0.00002f, 0.01175f},
+        {969.0f, 257.0f, 0.453736f, 0.25298f, 0.55648f, 0.13235f, 1.9727f, 0.1315f, -0.05818f,
+         0.01575f, -0.00371f, 0.01145f},
+        {1234.0f, 391.0f, 0.585725f, 0.26598f, 0.55319f, 0.13555f, 1.9929f, 0.1406f, -0.04451f,
+         0.01431f, 0.00106f, 0.01435f},
+        {1520.0f, 591.0f, 0.758604f, 0.27584f, 0.56011f, 0.13709f, 2.1150f, 0.1500f, -0.03372f,
+         0.01873f, 0.00181f, 0.01334f},
+        {1786.0f, 811.0f, 0.886360f, 0.28360f, 0.56394f, 0.14057f, 2.0931f, 0.1252f, -0.02254f,
+         0.02185f, 0.00433f, 0.01473f},
+        {2051.0f, 1064.0f, 0.979075f, 0.29046f, 0.56677f, 0.14572f, 2.1106f, 0.1120f, -0.01491f,
+         0.02926f, 0.00670f, 0.01765f},
+        {2297.0f, 1311.0f, 1.071594f, 0.29825f, 0.56897f, 0.15027f, 2.0879f, 0.0968f, -0.00698f,
+         0.03116f, 0.00959f, 0.01546f},
+        {2562.0f, 1616.0f, 1.242496f, 0.30512f, 0.57554f, 0.15474f, 2.1029f, 0.0865f, 0.00012f,
+         0.03911f, 0.01374f, 0.01716f},
+        {2820.0f, 1964.0f, 1.369811f, 0.31161f, 0.58059f, 0.15784f, 2.0707f, 0.0733f, 0.00690f,
+         0.04305f, 0.01620f, 0.01524f},
+        {3073.0f, 2316.0f, 1.458197f, 0.31696f, 0.58725f, 0.16195f, 2.0918f, 0.0645f, 0.01347f,
+         0.05147f, 0.01995f, 0.01842f},
+        {3298.0f, 2660.0f, 1.575807f, 0.32368f, 0.59407f, 0.16541f, 2.0601f, 0.0498f, 0.02010f,
+         0.05619f, 0.02402f, 0.01685f},
+        {3514.0f, 3011.0f, 1.672075f, 0.32882f, 0.60148f, 0.16674f, 2.0583f, 0.0422f, 0.02364f,
+         0.06350f, 0.02863f, 0.01851f},
+};
+
+constexpr RgbKnotLeakModel kStk2600LeakModel = {
+        .calR = 246.0f,
+        .calG = 253.0f,
+        .calB = 255.0f,
+        .crossGamma = 1.20f,
+        .knots = kStk2600Knots,
+        .knotCount = sizeof(kStk2600Knots) / sizeof(kStk2600Knots[0]),
+};
+
+// Uses a 72x56 ROI centered over the sensor (791, 47) so status-bar icon shifts on dark UIs
+// cancel out across ~2 icon pitches while staying inside the light-theme header luminance band.
 constexpr FusionProfile kStk2600Profile = {
-        .r = {1150.0f, 1150.0f, -0.000008f, 0.015591f, 0.370995f, 0.0f},
-        .g = {1850.0f, 1850.0f, -0.000021f, 0.024686f, 2.005894f, 0.0f},
-        .b = {458.0f, 458.0f, 0.000002f, 0.005974f, -0.1613f, 0.0f},
-        .w = {290.0f, 290.0f, -0.000027f, 0.01398f, -2.3889f, 0.0f},
-        .grayR = 0.291f,
-        .grayG = 0.63f,
-        .grayB = 0.079f,
-        .pwmSep1 = 8.0f,
-        .pwmSep2 = 1200.0f,
-        .pwmSep3 = 2100.0f,
-        .pwmP1 = 0.000088f,
-        .pwmP2 = -0.0064f,
-        .pwmP3 = 15.549f,
-        .pwmP4 = 0.000080f,
-        .pwmP5 = -0.00375f,
-        .pwmP6 = 16.444f,
-        .pwmP7 = 0.000074f,
-        .pwmP8 = 0.0131f,
-        .pwmP9 = 18.049f,
-        .roi = {779, 35, 803, 59},
+        .polyModel = nullptr,
+        .knotModel = &kStk2600LeakModel,
+        .roi = {755, 19, 827, 75},
+};
+
+// Calibration profile for project 23683 TCS3701 variant from stock oplus_fusion_light_args*.xml
+constexpr PolyLeakModel kTcs3701LeakModel = {
+        .color =
+                {
+                        .r = {1250.0f, 1250.0f, 0.000019f, 0.0129f, 0.5552f, 0.0f},
+                        .g = {1179.0f, 1179.0f, 0.000013f, 0.0153f, -0.1211f, 0.0f},
+                        .b = {525.0f, 525.0f, 0.000007f, 0.0065f, -0.0506f, 0.0f},
+                        .w = {275.0f, 275.0f, 0.000004f, 0.0032f, 0.005f, 0.0f},
+                        .grayR = 0.48f,
+                        .grayG = 0.361f,
+                        .grayB = 0.159f,
+                },
+        .pwm =
+                {
+                        .sep1 = 120.0f,
+                        .sep2 = 900.0f,
+                        .sep3 = 2350.0f,
+                        .p1 = 0.00007f,
+                        .p2 = -0.0056f,
+                        .p3 = 9.808f,
+                        .p4 = 0.000085f,
+                        .p5 = -0.0186f,
+                        .p6 = 9.627f,
+                        .p7 = 0.000063f,
+                        .p8 = 0.1149f,
+                        .p9 = -182.95f,
+                },
 };
 
 constexpr FusionProfile kTcs3701Profile = {
-        .r = {1250.0f, 1250.0f, 0.000019f, 0.0129f, 0.5552f, 0.0f},
-        .g = {1179.0f, 1179.0f, 0.000013f, 0.0153f, -0.1211f, 0.0f},
-        .b = {525.0f, 525.0f, 0.000007f, 0.0065f, -0.0506f, 0.0f},
-        .w = {275.0f, 275.0f, 0.000004f, 0.0032f, 0.005f, 0.0f},
-        .grayR = 0.48f,
-        .grayG = 0.361f,
-        .grayB = 0.159f,
-        .pwmSep1 = 120.0f,
-        .pwmSep2 = 900.0f,
-        .pwmSep3 = 2350.0f,
-        .pwmP1 = 0.00007f,
-        .pwmP2 = -0.0056f,
-        .pwmP3 = 9.808f,
-        .pwmP4 = 0.000085f,
-        .pwmP5 = -0.0186f,
-        .pwmP6 = 9.627f,
-        .pwmP7 = 0.000063f,
-        .pwmP8 = 0.1149f,
-        .pwmP9 = -182.95f,
+        .polyModel = &kTcs3701LeakModel,
+        .knotModel = nullptr,
         .roi = {774, 30, 808, 64},
 };
+
+float lerp(float a, float b, float t) {
+    return a + (b - a) * t;
+}
 
 float evalScaledPoly(const ChannelPoly& p, float v, float scale) {
     const float poly = p.c1 * v * v * v + p.c2 * v * v + p.c3 * v + p.del;
     return std::max(0.0f, poly * scale);
 }
 
-float evalPwmScale(const FusionProfile& prof, int32_t blLevel) {
-    if (blLevel <= 0) {
+float evalPolyLeakLux(const PolyLeakModel& model, int32_t blLevel, uint8_t r, uint8_t g,
+                      uint8_t b) {
+    const PolyColorModel& cm = model.color;
+    const float rf = static_cast<float>(r);
+    const float gf = static_cast<float>(g);
+    const float bf = static_cast<float>(b);
+    const float wf = cm.grayR * rf + cm.grayG * gf + cm.grayB * bf;
+    const float wScale = (cm.r.maxVal + cm.g.maxVal + cm.b.maxVal - cm.w.maxVal) / cm.w.maxCal;
+    const float base = evalScaledPoly(cm.r, rf, cm.r.maxVal / cm.r.maxCal) +
+                       evalScaledPoly(cm.g, gf, cm.g.maxVal / cm.g.maxCal) +
+                       evalScaledPoly(cm.b, bf, cm.b.maxVal / cm.b.maxCal) -
+                       evalScaledPoly(cm.w, wf, wScale);
+    if (base <= 0.0f) {
         return 0.0f;
     }
-    const float bl = std::max(static_cast<float>(blLevel), prof.pwmSep1);
+
+    const PwmCurve& pwm = model.pwm;
+    const float bl = std::max(static_cast<float>(blLevel), pwm.sep1);
     float rawPwm = 0.0f;
-    if (bl < prof.pwmSep2) {
-        rawPwm = prof.pwmP1 * bl * bl + prof.pwmP2 * bl + prof.pwmP3;
-    } else if (bl < prof.pwmSep3) {
-        rawPwm = prof.pwmP4 * bl * bl + prof.pwmP5 * bl + prof.pwmP6;
+    if (bl < pwm.sep2) {
+        rawPwm = pwm.p1 * bl * bl + pwm.p2 * bl + pwm.p3;
+    } else if (bl < pwm.sep3) {
+        rawPwm = pwm.p4 * bl * bl + pwm.p5 * bl + pwm.p6;
     } else {
-        rawPwm = prof.pwmP7 * bl * bl + prof.pwmP8 * bl + prof.pwmP9;
+        rawPwm = pwm.p7 * bl * bl + pwm.p8 * bl + pwm.p9;
     }
-    return std::max(0.0f, rawPwm) / 1000.0f;
+    return base * (std::max(0.0f, rawPwm) / 1000.0f);
+}
+
+float evalPchipSegment(const RgbLeakKnot& lo, const RgbLeakKnot& hi, float bl) {
+    const float h = hi.bl - lo.bl;
+    const float t = (bl - lo.bl) / h;
+    const float t2 = t * t;
+    const float t3 = t2 * t;
+    const float h00 = 2.0f * t3 - 3.0f * t2 + 1.0f;
+    const float h10 = t3 - 2.0f * t2 + t;
+    const float h01 = -2.0f * t3 + 3.0f * t2;
+    const float h11 = t3 - t2;
+    return h00 * lo.whiteLux + h10 * h * lo.whiteSlope + h01 * hi.whiteLux +
+           h11 * h * hi.whiteSlope;
+}
+
+float evalKnotLeakLux(const RgbKnotLeakModel& model, int32_t blLevel, uint8_t r, uint8_t g,
+                      uint8_t b) {
+    if (model.knotCount == 0 || (r == 0 && g == 0 && b == 0)) {
+        return 0.0f;
+    }
+
+    const float bl = static_cast<float>(blLevel);
+    const RgbLeakKnot& first = model.knots[0];
+    const RgbLeakKnot& last = model.knots[model.knotCount - 1];
+
+    RgbLeakKnot interp{};
+    if (bl <= first.bl) {
+        interp = first;
+        interp.whiteLux = std::max(0.0f, first.whiteLux + first.whiteSlope * (bl - first.bl));
+    } else if (bl >= last.bl) {
+        interp = last;
+        interp.whiteLux = last.whiteLux + last.whiteSlope * (bl - last.bl);
+    } else {
+        size_t idx = 0;
+        while (idx + 1 < model.knotCount && model.knots[idx + 1].bl < bl) {
+            ++idx;
+        }
+        const RgbLeakKnot& lo = model.knots[idx];
+        const RgbLeakKnot& hi = model.knots[idx + 1];
+        const float u = (bl - lo.bl) / (hi.bl - lo.bl);
+        interp.whiteLux = evalPchipSegment(lo, hi, bl);
+        interp.weightR = lerp(lo.weightR, hi.weightR, u);
+        interp.weightG = lerp(lo.weightG, hi.weightG, u);
+        interp.weightB = lerp(lo.weightB, hi.weightB, u);
+        interp.gamma = lerp(lo.gamma, hi.gamma, u);
+        interp.linearMix = lerp(lo.linearMix, hi.linearMix, u);
+        interp.crossRG = lerp(lo.crossRG, hi.crossRG, u);
+        interp.crossGB = lerp(lo.crossGB, hi.crossGB, u);
+        interp.crossRB = lerp(lo.crossRB, hi.crossRB, u);
+        interp.crossRGB = lerp(lo.crossRGB, hi.crossRGB, u);
+    }
+
+    if (interp.whiteLux <= 0.0f) {
+        return 0.0f;
+    }
+
+    auto channelDrive = [&](uint8_t val, float cal, float& crossOut) {
+        if (val == 0) {
+            crossOut = 0.0f;
+            return 0.0f;
+        }
+        const float x = static_cast<float>(val) / cal;
+        crossOut = std::pow(x, model.crossGamma);
+        return interp.linearMix * x + (1.0f - interp.linearMix) * std::pow(x, interp.gamma);
+    };
+
+    float xr = 0.0f;
+    float xg = 0.0f;
+    float xb = 0.0f;
+    const float fr = channelDrive(r, model.calR, xr);
+    const float fg = channelDrive(g, model.calG, xg);
+    const float fb = channelDrive(b, model.calB, xb);
+
+    const float rel =
+            (interp.weightR * fr + interp.weightG * fg + interp.weightB * fb) -
+            (interp.crossRG * xr * xg + interp.crossGB * xg * xb + interp.crossRB * xr * xb) +
+            interp.crossRGB * xr * xg * xb;
+    return std::max(0.0f, interp.whiteLux * rel);
 }
 
 float computeLeakLux(const FusionProfile& prof, int32_t blLevel, uint8_t r, uint8_t g, uint8_t b) {
     if (blLevel <= 0) {
         return 0.0f;
     }
-    const float rf = static_cast<float>(r);
-    const float gf = static_cast<float>(g);
-    const float bf = static_cast<float>(b);
-    const float wf = prof.grayR * rf + prof.grayG * gf + prof.grayB * bf;
-    const float wScale =
-            (prof.r.maxVal + prof.g.maxVal + prof.b.maxVal - prof.w.maxVal) / prof.w.maxCal;
-    const float base = evalScaledPoly(prof.r, rf, prof.r.maxVal / prof.r.maxCal) +
-                       evalScaledPoly(prof.g, gf, prof.g.maxVal / prof.g.maxCal) +
-                       evalScaledPoly(prof.b, bf, prof.b.maxVal / prof.b.maxCal) -
-                       evalScaledPoly(prof.w, wf, wScale);
-    if (base <= 0.0f) {
-        return 0.0f;
+    if (prof.knotModel != nullptr) {
+        return evalKnotLeakLux(*prof.knotModel, blLevel, r, g, b);
     }
-    return base * evalPwmScale(prof, blLevel);
+    if (prof.polyModel != nullptr) {
+        return evalPolyLeakLux(*prof.polyModel, blLevel, r, g, b);
+    }
+    return 0.0f;
 }
 
 class BacklightReader {
@@ -233,8 +407,10 @@ class OplusSscSubHal : public ISensorsSubHal {
         {
             std::lock_guard<std::mutex> lock(mWorkerMutex);
             mStopWorker = true;
+            mWorkerRunnableAtomic.store(false, std::memory_order_release);
         }
         mWorkerCv.notify_all();
+        mRgbCv.notify_all();
         if (mWorkerThread.joinable()) {
             mWorkerThread.join();
         }
@@ -513,19 +689,30 @@ class OplusSscSubHal : public ISensorsSubHal {
         {
             std::lock_guard<std::mutex> lock(mWorkerMutex);
             mWorkerActive = active;
+            mWorkerRunnableAtomic.store(active && !mStopWorker, std::memory_order_release);
             if (pollNow) {
                 mPollRequested = true;
             }
         }
         mWorkerCv.notify_one();
+        if (!active) {
+            mRgbCv.notify_all();
+        }
     }
 
-    void requestWorkerPoll() {
+    bool requestWorkerPoll() {
+        bool active = false;
         {
             std::lock_guard<std::mutex> lock(mWorkerMutex);
-            mPollRequested = true;
+            active = mWorkerActive && !mStopWorker;
+            if (active) {
+                mPollRequested = true;
+            }
         }
-        mWorkerCv.notify_one();
+        if (active) {
+            mWorkerCv.notify_one();
+        }
+        return active;
     }
     class CallbackProxy : public IHalProxyCallback {
       public:
@@ -582,16 +769,20 @@ class OplusSscSubHal : public ISensorsSubHal {
     }
 
     void invalidateRgbCache(bool clearError = false) {
-        std::lock_guard<std::mutex> cacheLock(mRgbMutex);
-        mRgbCacheValid = false;
-        mRgbCacheMaybeValid.store(false, std::memory_order_release);
-        mRgbR = 0;
-        mRgbG = 0;
-        mRgbB = 0;
-        mRgbTimestampNs = 0;
-        if (clearError) {
-            mLastCwbErrorNs = 0;
+        {
+            std::lock_guard<std::mutex> cacheLock(mRgbMutex);
+            mRgbCacheValid = false;
+            mRgbCacheMaybeValid.store(false, std::memory_order_release);
+            mRgbR = 0;
+            mRgbG = 0;
+            mRgbB = 0;
+            mRgbTimestampNs = 0;
+            if (clearError) {
+                mLastCwbErrorNs = 0;
+            }
+            ++mRgbAttemptSeq;
         }
+        mRgbCv.notify_all();
     }
 
     void clearRgbError() {
@@ -600,10 +791,14 @@ class OplusSscSubHal : public ISensorsSubHal {
     }
 
     void recordRgbError(int64_t errorNs) {
-        std::lock_guard<std::mutex> cacheLock(mRgbMutex);
-        mRgbCacheValid = false;
-        mRgbCacheMaybeValid.store(false, std::memory_order_release);
-        mLastCwbErrorNs = errorNs;
+        {
+            std::lock_guard<std::mutex> cacheLock(mRgbMutex);
+            // Keep last valid RGB across transient CWB errors until kCwbFallbackMaxNs expires
+            // instead of dropping compensation to zero on a single failed frame readback.
+            mLastCwbErrorNs = errorNs;
+            ++mRgbAttemptSeq;
+        }
+        mRgbCv.notify_all();
     }
 
     Result applyAlsBatch(int32_t targetHandle, int64_t period, int64_t latency) {
@@ -703,40 +898,7 @@ class OplusSscSubHal : public ISensorsSubHal {
                 continue;
             }
 
-            float compLux = 0.0f;
-            const int32_t blLevel = mBacklightReader.read();
-            if (blLevel > 0 && profile != nullptr) {
-                uint8_t r = 0;
-                uint8_t g = 0;
-                uint8_t b = 0;
-                bool rgbOk = false;
-                bool needRefresh = false;
-                const int64_t nowNs = ::android::elapsedRealtimeNano();
-                {
-                    std::lock_guard<std::mutex> cacheLock(mRgbMutex);
-                    const int64_t ageNs = nowNs - mRgbTimestampNs;
-                    if (mRgbCacheValid && ageNs <= kCwbCacheStaleNs) {
-                        r = mRgbR;
-                        g = mRgbG;
-                        b = mRgbB;
-                        rgbOk = true;
-                    }
-                    const bool errorReady = (mLastCwbErrorNs == 0) ||
-                                            (nowNs - mLastCwbErrorNs) >= kCwbErrorBackoffNs;
-                    if ((!mRgbCacheValid || ageNs >= kCwbRefreshIntervalNs) && errorReady) {
-                        needRefresh = true;
-                    }
-                }
-                if (needRefresh) {
-                    requestWorkerPoll();
-                }
-                if (rgbOk) {
-                    compLux = computeLeakLux(*profile, blLevel, r, g, b);
-                }
-            } else if (blLevel == 0 && mRgbCacheMaybeValid.load(std::memory_order_acquire)) {
-                invalidateRgbCache(false);
-            }
-
+            const float compLux = samplePanelLeakLux(profile);
             const float netLux = std::max(0.0f, ev.u.data[0] - compLux);
 
             if (wiseEnabled) {
@@ -758,6 +920,70 @@ class OplusSscSubHal : public ISensorsSubHal {
         if (!outEvents.empty()) {
             realCb->postEvents(outEvents, std::move(wakelock));
         }
+    }
+
+    float samplePanelLeakLux(const FusionProfile* profile) {
+        int32_t blLevel = mBacklightReader.read();
+        if (blLevel <= 0 || profile == nullptr) {
+            if (blLevel == 0 && mRgbCacheMaybeValid.load(std::memory_order_acquire)) {
+                invalidateRgbCache(false);
+            }
+            return 0.0f;
+        }
+
+        uint8_t r = 0;
+        uint8_t g = 0;
+        uint8_t b = 0;
+        bool rgbOk = false;
+        bool needSyncWait = false;
+        uint64_t waitStartSeq = 0;
+        const int64_t nowNs = ::android::elapsedRealtimeNano();
+        auto readCachedRgbLocked = [&](int64_t tsNs, int64_t maxAgeNs) {
+            if (!mRgbCacheValid || (tsNs - mRgbTimestampNs) > maxAgeNs) {
+                return false;
+            }
+            r = mRgbR;
+            g = mRgbG;
+            b = mRgbB;
+            return true;
+        };
+
+        {
+            std::lock_guard<std::mutex> cacheLock(mRgbMutex);
+            const bool errorReady =
+                    (mLastCwbErrorNs == 0) || (nowNs - mLastCwbErrorNs) >= kCwbErrorBackoffNs;
+            if (readCachedRgbLocked(nowNs, kCwbRefreshIntervalNs - 1)) {
+                rgbOk = true;
+            } else if (errorReady) {
+                needSyncWait = true;
+                waitStartSeq = mRgbAttemptSeq;
+            } else {
+                rgbOk = readCachedRgbLocked(nowNs, kCwbFallbackMaxNs);
+            }
+        }
+
+        if (needSyncWait) {
+            const bool workerActive = requestWorkerPoll();
+            std::unique_lock<std::mutex> cacheLock(mRgbMutex);
+            if (workerActive) {
+                mRgbCv.wait_for(cacheLock, std::chrono::milliseconds(kCwbSyncWaitMs), [&] {
+                    return mRgbAttemptSeq != waitStartSeq ||
+                           !mWorkerRunnableAtomic.load(std::memory_order_acquire);
+                });
+            }
+            rgbOk = readCachedRgbLocked(::android::elapsedRealtimeNano(), kCwbFallbackMaxNs);
+            cacheLock.unlock();
+            const int32_t postBl = mBacklightReader.read();
+            if (postBl >= 0) {
+                blLevel = postBl;
+            }
+        }
+
+        if (blLevel == 0 && mRgbCacheMaybeValid.load(std::memory_order_acquire)) {
+            invalidateRgbCache(false);
+            return 0.0f;
+        }
+        return (rgbOk && blLevel > 0) ? computeLeakLux(*profile, blLevel, r, g, b) : 0.0f;
     }
 
     void cwbWorkerLoop() {
@@ -785,9 +1011,7 @@ class OplusSscSubHal : public ISensorsSubHal {
 
             const int32_t blLevel = mBacklightReader.read();
             if (blLevel <= 0) {
-                if (blLevel == 0 && mRgbCacheMaybeValid.load(std::memory_order_acquire)) {
-                    invalidateRgbCache(false);
-                }
+                invalidateRgbCache(false);
                 continue;
             }
 
@@ -826,14 +1050,18 @@ class OplusSscSubHal : public ISensorsSubHal {
 
             const int64_t nowNs = ::android::elapsedRealtimeNano();
             if (cwbErr == Error::NONE) {
-                std::lock_guard<std::mutex> cacheLock(mRgbMutex);
-                mRgbR = rgb[0];
-                mRgbG = rgb[1];
-                mRgbB = rgb[2];
-                mRgbTimestampNs = nowNs;
-                mRgbCacheValid = true;
-                mRgbCacheMaybeValid.store(true, std::memory_order_release);
-                mLastCwbErrorNs = 0;
+                {
+                    std::lock_guard<std::mutex> cacheLock(mRgbMutex);
+                    mRgbR = rgb[0];
+                    mRgbG = rgb[1];
+                    mRgbB = rgb[2];
+                    mRgbTimestampNs = nowNs;
+                    mRgbCacheValid = true;
+                    mRgbCacheMaybeValid.store(true, std::memory_order_release);
+                    mLastCwbErrorNs = 0;
+                    ++mRgbAttemptSeq;
+                }
+                mRgbCv.notify_all();
             } else {
                 recordRgbError(nowNs);
             }
@@ -859,6 +1087,7 @@ class OplusSscSubHal : public ISensorsSubHal {
     const FusionProfile* mProfile = &kStk2600Profile;
 
     std::mutex mRgbMutex;
+    std::condition_variable mRgbCv;
     std::atomic<bool> mRgbCacheMaybeValid{false};
     bool mRgbCacheValid = false;
     uint8_t mRgbR = 0;
@@ -866,9 +1095,11 @@ class OplusSscSubHal : public ISensorsSubHal {
     uint8_t mRgbB = 0;
     int64_t mRgbTimestampNs = 0;
     int64_t mLastCwbErrorNs = 0;
+    uint64_t mRgbAttemptSeq = 0;
 
     std::mutex mWorkerMutex;
     std::condition_variable mWorkerCv;
+    std::atomic<bool> mWorkerRunnableAtomic{false};
     bool mStopWorker = false;
     bool mWorkerActive = false;
     bool mPollRequested = false;
