@@ -28,6 +28,13 @@ using aidl::android::hardware::biometrics::fingerprint::SensorLocation;
 using aidl::android::hardware::biometrics::fingerprint::SensorProps;
 
 namespace {
+template <typename T>
+void SetDisplay(T& loc, const std::string& display) {
+    if constexpr (requires { loc.display; }) {
+        loc.display = "local:" + display;
+    }
+}
+
 std::optional<std::pair<int32_t, int32_t>> GetScreenResolution() {
     std::string value;
     if (!ReadFileToString("/sys/class/drm/card0-DSI-1/modes", &value)) {
@@ -93,7 +100,7 @@ SensorProps SensorPropsInit(SensorProps props) {
                     loc.sensorLocationX = x;
                     loc.sensorLocationY = y;
                     if (parts.size() >= 3 && !parts[2].empty()) {
-                        loc.display = "local:" + parts[2];
+                        SetDisplay(loc, parts[2]);
                     }
 
                     props.sensorLocations.push_back(loc);
