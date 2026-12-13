@@ -480,6 +480,7 @@ float computeProfileLeakLux(const FusionProfile& prof, int32_t blLevel, const Rg
 
 class BacklightReader {
   public:
+    explicit BacklightReader(const char* path = kBacklightPath) : mPath(path) {}
     ~BacklightReader() { closeLocked(); }
 
     int32_t read() {
@@ -488,7 +489,7 @@ class BacklightReader {
         ssize_t n = -1;
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (mFd < 0) {
-                mFd = TEMP_FAILURE_RETRY(open(kBacklightPath, O_RDONLY | O_CLOEXEC));
+                mFd = TEMP_FAILURE_RETRY(open(mPath, O_RDONLY | O_CLOEXEC));
                 if (mFd < 0) {
                     return -1;
                 }
@@ -520,6 +521,7 @@ class BacklightReader {
     }
 
     std::mutex mMutex;
+    const char* mPath;
     int mFd = -1;
 };
 
@@ -1045,8 +1047,15 @@ class OplusSscSubHal : public ISensorsSubHal {
                 continue;
             }
 
-            const float compLux = samplePanelLeakLux(profile);
-            const float netLux = std::max(0.0f, ev.u.data[0] - compLux);
+            bool cwbUnavailable = false;
+            const float compLux = samplePanelLeakLux(profile, &cwbUnavailable);
+            float netLux = std::max(0.0f, ev.u.data[0] - compLux);
+            if (cwbUnavailable && mHasLastValidNetLux) {
+                netLux = mLastValidNetLux;
+            } else if (!cwbUnavailable) {
+                mLastValidNetLux = netLux;
+                mHasLastValidNetLux = true;
+            }
 
             if (wiseEnabled) {
                 Event wiseOut = ev;
@@ -1078,7 +1087,16 @@ class OplusSscSubHal : public ISensorsSubHal {
         }
     }
 
-    float samplePanelLeakLux(const FusionProfile* profile) {
+    float samplePanelLeakLux(const FusionProfile* profile, bool* cwbUnavailable) {
+        if (cwbUnavailable != nullptr) {
+            *cwbUnavailable = false;
+        }
+        if (mDimAlphaReader.read() > 0) {
+            if (cwbUnavailable != nullptr) {
+                *cwbUnavailable = true;
+            }
+            return 0.0f;
+        }
         int32_t blLevel = mBacklightReader.read();
         if (blLevel <= 0 || profile == nullptr) {
             if (blLevel == 0) {
@@ -1140,9 +1158,16 @@ class OplusSscSubHal : public ISensorsSubHal {
             handleZeroBacklight();
             return 0.0f;
         }
-        return (rgbOk && blLevel > 0)
-                       ? computeProfileLeakLux(*profile, blLevel, cells.data(), cellCount)
-                       : 0.0f;
+        if (rgbOk && blLevel > 0) {
+            return computeProfileLeakLux(*profile, blLevel, cells.data(), cellCount);
+        }
+        if (cwbUnavailable != nullptr && blLevel > 0) {
+            std::lock_guard<std::mutex> cacheLock(mRgbMutex);
+            if (mLastCwbErrorNs != 0) {
+                *cwbUnavailable = true;
+            }
+        }
+        return 0.0f;
     }
 
     void disableCwbIfNeeded(sp<ICwbService>& cwbService, bool& cwbEnabled) {
@@ -1297,6 +1322,7 @@ class OplusSscSubHal : public ISensorsSubHal {
     ISensorsSubHal* mImpl;
     std::atomic<int32_t> mWiseHandleAtomic{-1};
     BacklightReader mBacklightReader;
+    BacklightReader mDimAlphaReader{"/sys/kernel/oplus_display/dim_alpha"};
     std::mutex mStateMutex;
     sp<CallbackProxy> mCallbackProxy;
     int32_t mWiseHandle = -1;
@@ -1321,6 +1347,8 @@ class OplusSscSubHal : public ISensorsSubHal {
     int64_t mRgbTimestampNs = 0;
     int64_t mLastCwbErrorNs = 0;
     uint64_t mRgbAttemptSeq = 0;
+    float mLastValidNetLux = 0.0f;
+    bool mHasLastValidNetLux = false;
 
     std::mutex mWorkerMutex;
     std::condition_variable mWorkerCv;
