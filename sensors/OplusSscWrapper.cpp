@@ -8,11 +8,14 @@
 
 #include <V2_1/SubHal.h>
 #include <android-base/logging.h>
+#include <android/hardware_buffer.h>
+#include <vndk/hardware_buffer.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <utils/SystemClock.h>
-#include <vendor/oplus/hardware/cwb/1.0/ICwbService.h>
+#include <vendor/display/config/2.0/IDisplayConfig.h>
+#include <vendor/display/config/2.0/IDisplayConfigCallback.h>
 
 #include <algorithm>
 #include <array>
@@ -35,6 +38,7 @@ using ::android::hardware::hidl_handle;
 using ::android::hardware::hidl_string;
 using ::android::hardware::hidl_vec;
 using ::android::hardware::Return;
+using ::android::hardware::Void;
 using ::android::hardware::sensors::V1_0::EventPayload;
 using ::android::hardware::sensors::V1_0::MetaDataEventType;
 using ::android::hardware::sensors::V1_0::OperationMode;
@@ -47,10 +51,243 @@ using ::android::hardware::sensors::V2_1::SensorInfo;
 using ::android::hardware::sensors::V2_1::SensorType;
 using ::android::hardware::sensors::V2_1::implementation::IHalProxyCallback;
 using ::android::hardware::sensors::V2_1::implementation::ISensorsSubHal;
-using ::vendor::oplus::hardware::cwb::V1_0::CwbRect;
-using ::vendor::oplus::hardware::cwb::V1_0::Error;
-using ::vendor::oplus::hardware::cwb::V1_0::ICwbService;
-using ::vendor::oplus::hardware::cwb::V1_0::Rgb;
+using ::vendor::display::config::V2_0::IDisplayConfig;
+using ::vendor::display::config::V2_0::IDisplayConfigCallback;
+
+struct CwbRect {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+};
+
+using Rgb = std::array<uint8_t, 3>;
+
+struct QtiCwbRect {
+    uint32_t left;
+    uint32_t top;
+    uint32_t right;
+    uint32_t bottom;
+};
+
+struct QtiCwbBufferParams {
+    uint32_t disp_id;
+    QtiCwbRect rect;
+    bool post_processed;
+};
+
+constexpr uint32_t kQtiOpSetCwbOutputBuffer = 32;
+constexpr uint32_t kQtiOpDestroy = 0xFFFF;
+
+class CafCwbCallback : public IDisplayConfigCallback {
+  public:
+    Return<void> perform(uint32_t op_code, const hidl_vec<uint8_t>& input_params,
+                         const hidl_vec<hidl_handle>& /*input_handles*/) override {
+        if (op_code == kQtiOpSetCwbOutputBuffer) {
+            int32_t err = -1;
+            if (input_params.size() >= sizeof(int32_t)) {
+                err = *reinterpret_cast<const int32_t*>(input_params.data());
+            }
+            {
+                std::lock_guard<std::mutex> lock(mMutex);
+                mError = err;
+                mDone = true;
+            }
+            mCv.notify_all();
+        }
+        return Void();
+    }
+
+    void reset() {
+        std::lock_guard<std::mutex> lock(mMutex);
+        mDone = false;
+        mError = -1;
+    }
+
+    bool waitDone(int64_t timeoutMs, int32_t* outError) {
+        std::unique_lock<std::mutex> lock(mMutex);
+        if (!mCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&] { return mDone; })) {
+            return false;
+        }
+        if (outError != nullptr) {
+            *outError = mError;
+        }
+        return true;
+    }
+
+  private:
+    std::mutex mMutex;
+    std::condition_variable mCv;
+    bool mDone = false;
+    int32_t mError = -1;
+};
+
+class CafCwbClient {
+  public:
+    ~CafCwbClient() { disconnect(); }
+
+    bool ensureConnected(uint32_t width, uint32_t height) {
+        if (mDisplayConfig == nullptr) {
+            mDisplayConfig = IDisplayConfig::tryGetService();
+            if (mDisplayConfig == nullptr) {
+                return false;
+            }
+            mCallback = new CafCwbCallback();
+            int32_t regErr = -1;
+            uint64_t handle = 0;
+            auto ret = mDisplayConfig->registerClient(
+                    "OplusSsc", mCallback, [&](int32_t err, uint64_t clientHandle) {
+                        regErr = err;
+                        handle = clientHandle;
+                    });
+            if (!ret.isOk() || regErr != 0) {
+                mDisplayConfig = nullptr;
+                mCallback = nullptr;
+                return false;
+            }
+            mClientHandle = handle;
+        }
+
+        if (mBuffer == nullptr || mBufWidth != width || mBufHeight != height) {
+            releaseBuffer();
+            AHardwareBuffer_Desc desc{};
+            desc.width = width;
+            desc.height = height;
+            desc.layers = 1;
+            desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+            desc.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                         AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+                         AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+            if (AHardwareBuffer_allocate(&desc, &mBuffer) != 0 || mBuffer == nullptr) {
+                mBuffer = nullptr;
+                return false;
+            }
+            mBufWidth = width;
+            mBufHeight = height;
+        }
+        return true;
+    }
+
+    void disconnect() {
+        if (mDisplayConfig != nullptr && mClientHandle != 0) {
+            mDisplayConfig->perform(mClientHandle, kQtiOpDestroy, {}, {},
+                                    [](int32_t, const hidl_vec<uint8_t>&,
+                                       const hidl_vec<hidl_handle>&) {});
+        }
+        mClientHandle = 0;
+        mDisplayConfig = nullptr;
+        mCallback = nullptr;
+        releaseBuffer();
+    }
+
+    bool capture(const CwbRect& roi, const std::vector<CwbRect>& cells,
+                 std::array<Rgb, 40>& outCells, size_t& outCount) {
+        outCount = 0;
+        if (roi.right <= roi.left || roi.bottom <= roi.top || cells.empty() ||
+            cells.size() > outCells.size()) {
+            return false;
+        }
+        const uint32_t w = static_cast<uint32_t>(roi.right - roi.left);
+        const uint32_t h = static_cast<uint32_t>(roi.bottom - roi.top);
+        if (!ensureConnected(w, h)) {
+            return false;
+        }
+
+        const native_handle_t* nativeHandle = AHardwareBuffer_getNativeHandle(mBuffer);
+        if (nativeHandle == nullptr) {
+            return false;
+        }
+
+        QtiCwbBufferParams params{};
+        params.disp_id = 1;  // DisplayConfig::DisplayType::kPrimary
+        params.rect = {static_cast<uint32_t>(roi.left), static_cast<uint32_t>(roi.top),
+                       static_cast<uint32_t>(roi.right), static_cast<uint32_t>(roi.bottom)};
+        params.post_processed = true;
+
+        hidl_vec<uint8_t> inputParams;
+        inputParams.setToExternal(reinterpret_cast<uint8_t*>(&params), sizeof(params));
+        std::vector<hidl_handle> handleVec;
+        handleVec.emplace_back(nativeHandle);
+        hidl_vec<hidl_handle> inputHandles(handleVec);
+
+        mCallback->reset();
+        int32_t callErr = -1;
+        auto ret = mDisplayConfig->perform(
+                mClientHandle, kQtiOpSetCwbOutputBuffer, inputParams, inputHandles,
+                [&](int32_t err, const hidl_vec<uint8_t>&, const hidl_vec<hidl_handle>&) {
+                    callErr = err;
+                });
+        if (!ret.isOk()) {
+            disconnect();
+            return false;
+        }
+        if (callErr != 0) {
+            return false;
+        }
+
+        int32_t cbErr = -1;
+        if (!mCallback->waitDone(85, &cbErr) || cbErr != 0) {
+            return false;
+        }
+
+        void* vaddr = nullptr;
+        if (AHardwareBuffer_lock(mBuffer, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr,
+                                 &vaddr) != 0 ||
+            vaddr == nullptr) {
+            return false;
+        }
+
+        AHardwareBuffer_Desc desc{};
+        AHardwareBuffer_describe(mBuffer, &desc);
+        const auto* base = static_cast<const uint8_t*>(vaddr);
+        const uint32_t stridePx = desc.stride > 0 ? desc.stride : w;
+
+        for (size_t i = 0; i < cells.size(); ++i) {
+            const int32_t x0 = std::max(0, cells[i].left - roi.left);
+            const int32_t y0 = std::max(0, cells[i].top - roi.top);
+            const int32_t x1 = std::min(static_cast<int32_t>(w), cells[i].right - roi.left);
+            const int32_t y1 = std::min(static_cast<int32_t>(h), cells[i].bottom - roi.top);
+            uint64_t sumR = 0, sumG = 0, sumB = 0, cnt = 0;
+            for (int32_t y = y0; y < y1; ++y) {
+                const uint8_t* row = base + static_cast<size_t>(y) * stridePx * 4;
+                for (int32_t x = x0; x < x1; ++x) {
+                    const uint8_t* px = row + static_cast<size_t>(x) * 4;
+                    sumR += px[0];
+                    sumG += px[1];
+                    sumB += px[2];
+                    ++cnt;
+                }
+            }
+            if (cnt > 0) {
+                outCells[i] = {static_cast<uint8_t>((sumR + cnt / 2) / cnt),
+                               static_cast<uint8_t>((sumG + cnt / 2) / cnt),
+                               static_cast<uint8_t>((sumB + cnt / 2) / cnt)};
+            } else {
+                outCells[i] = {0, 0, 0};
+            }
+        }
+        outCount = cells.size();
+        AHardwareBuffer_unlock(mBuffer, nullptr);
+        return true;
+    }
+
+  private:
+    void releaseBuffer() {
+        if (mBuffer != nullptr) {
+            AHardwareBuffer_release(mBuffer);
+            mBuffer = nullptr;
+        }
+        mBufWidth = 0;
+        mBufHeight = 0;
+    }
+
+    sp<IDisplayConfig> mDisplayConfig;
+    sp<CafCwbCallback> mCallback;
+    uint64_t mClientHandle = 0;
+    AHardwareBuffer* mBuffer = nullptr;
+    uint32_t mBufWidth = 0;
+    uint32_t mBufHeight = 0;
+};
 
 constexpr char kSscSubHalLib[] = "sensors.ssc.so";
 constexpr char kBacklightPath[] = "/sys/class/backlight/panel0-backlight/brightness";
@@ -1170,22 +1407,17 @@ class OplusSscSubHal : public ISensorsSubHal {
         return 0.0f;
     }
 
-    void disableCwbIfNeeded(sp<ICwbService>& cwbService, bool& cwbEnabled) {
+    void disableCwbIfNeeded(CafCwbClient& cwbClient, bool& cwbEnabled) {
         if (!cwbEnabled) {
             return;
         }
-        if (cwbService != nullptr) {
-            auto disableRet = cwbService->disable();
-            if (!disableRet.isOk()) {
-                cwbService = nullptr;
-            }
-        }
+        cwbClient.disconnect();
         cwbEnabled = false;
         mCwbEnabledAtomic.store(false, std::memory_order_release);
     }
 
     void cwbWorkerLoop() {
-        sp<ICwbService> cwbService;
+        CafCwbClient cwbClient;
         bool cwbEnabled = false;
         const FusionProfile* cachedProfile = nullptr;
         std::vector<CwbRect> cachedRects;
@@ -1206,7 +1438,7 @@ class OplusSscSubHal : public ISensorsSubHal {
                 mPollRequested = false;
             }
             if (doDisable) {
-                disableCwbIfNeeded(cwbService, cwbEnabled);
+                disableCwbIfNeeded(cwbClient, cwbEnabled);
                 invalidateRgbCache(false);
                 continue;
             }
@@ -1221,7 +1453,7 @@ class OplusSscSubHal : public ISensorsSubHal {
             const int32_t blLevel = mBacklightReader.read();
             if (blLevel <= 0) {
                 if (blLevel == 0) {
-                    disableCwbIfNeeded(cwbService, cwbEnabled);
+                    disableCwbIfNeeded(cwbClient, cwbEnabled);
                 }
                 invalidateRgbCache(false);
                 continue;
@@ -1236,71 +1468,14 @@ class OplusSscSubHal : public ISensorsSubHal {
                 continue;
             }
 
-            if (cwbService == nullptr) {
-                cwbService = ICwbService::tryGetService();
-                cwbEnabled = false;
-                mCwbEnabledAtomic.store(false, std::memory_order_release);
-                if (cwbService == nullptr) {
-                    recordRgbError(::android::elapsedRealtimeNano());
-                    continue;
-                }
-            }
-
-            if (!cwbEnabled) {
-                auto enableRet = cwbService->enable();
-                if (!enableRet.isOk() || !static_cast<bool>(enableRet)) {
-                    cwbService = nullptr;
-                    recordRgbError(::android::elapsedRealtimeNano());
-                    continue;
-                }
-                cwbEnabled = true;
-                mCwbEnabledAtomic.store(true, std::memory_order_release);
-                bool stillActive = false;
-                {
-                    std::lock_guard<std::mutex> lock(mWorkerMutex);
-                    stillActive = mWorkerActive && !mStopWorker && !mDisableRequested;
-                    if (!stillActive) {
-                        mDisableRequested = false;
-                    }
-                }
-                if (!stillActive) {
-                    disableCwbIfNeeded(cwbService, cwbEnabled);
-                    invalidateRgbCache(false);
-                    continue;
-                }
-            }
-
-            Error cwbErr = Error::RESOUCE_BUSY;
             std::array<Rgb, kMaxGridCells> fetchedCells{};
             size_t fetchedCount = 0;
-            Return<void> ret(android::hardware::Status::ok());
-            if (cachedRects.size() == 1) {
-                ret = cwbService->getRGBValue(cachedRects[0], [&](Error err, const Rgb& outRgb) {
-                    cwbErr = err;
-                    fetchedCells[0] = outRgb;
-                    fetchedCount = 1;
-                });
-            } else {
-                ret = cwbService->getRGBValues(
-                        cachedRects, [&](Error err, const hidl_vec<Rgb>& outRgbs) {
-                            cwbErr = err;
-                            if (err == Error::NONE && outRgbs.size() == cachedRects.size()) {
-                                fetchedCount = outRgbs.size();
-                                std::copy_n(outRgbs.begin(), fetchedCount, fetchedCells.begin());
-                            }
-                        });
-            }
-
-            if (!ret.isOk()) {
-                cwbService = nullptr;
-                cwbEnabled = false;
-                mCwbEnabledAtomic.store(false, std::memory_order_release);
-                recordRgbError(::android::elapsedRealtimeNano());
-                continue;
-            }
-
+            const bool ok = cwbClient.capture(prof->roi, cachedRects, fetchedCells, fetchedCount);
             const int64_t nowNs = ::android::elapsedRealtimeNano();
-            if (cwbErr == Error::NONE && fetchedCount == cachedRects.size()) {
+
+            if (ok && fetchedCount == cachedRects.size()) {
+                cwbEnabled = true;
+                mCwbEnabledAtomic.store(true, std::memory_order_release);
                 {
                     std::lock_guard<std::mutex> cacheLock(mRgbMutex);
                     std::copy_n(fetchedCells.begin(), fetchedCount, mRgbCells.begin());
@@ -1316,7 +1491,7 @@ class OplusSscSubHal : public ISensorsSubHal {
                 recordRgbError(nowNs);
             }
         }
-        disableCwbIfNeeded(cwbService, cwbEnabled);
+        disableCwbIfNeeded(cwbClient, cwbEnabled);
     }
 
     ISensorsSubHal* mImpl;

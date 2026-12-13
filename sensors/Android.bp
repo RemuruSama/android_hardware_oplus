@@ -52,8 +52,9 @@ cc_library_shared {
         "libbase",
         "libhidlbase",
         "liblog",
+        "libnativewindow",
         "libutils",
-        "vendor.oplus.hardware.cwb@1.0",
+        "vendor.display.config@2.0",
     ],
     static_libs: [
         "android.hardware.sensors@2.X-multihal",
