@@ -5,6 +5,12 @@
 
 #include <aidl/android/hardware/vibrator/BnVibrator.h>
 
+#ifdef USE_RICHTAP_V4_EFFECTS
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#endif
+
 namespace aidl {
 namespace android {
 namespace hardware {
@@ -13,6 +19,9 @@ namespace vibrator {
 class Vibrator : public BnVibrator {
   public:
     Vibrator();
+#ifdef USE_RICHTAP_V4_EFFECTS
+    ~Vibrator();
+#endif
 
     ndk::ScopedAStatus getCapabilities(int32_t* _aidl_return) override;
     ndk::ScopedAStatus off() override;
@@ -44,6 +53,16 @@ class Vibrator : public BnVibrator {
     ndk::ScopedAStatus getSupportedBraking(std::vector<Braking>* supported) override;
     ndk::ScopedAStatus composePwle(const std::vector<PrimitivePwle>& composite,
                                    const std::shared_ptr<IVibratorCallback>& callback) override;
+
+#ifdef USE_RICHTAP_V4_EFFECTS
+  private:
+    void cancelComposition();
+
+    std::atomic<uint64_t> mCompositionSeq{0};
+    std::atomic<uint8_t> mAmplitude{0xff};
+    std::mutex mCancelMutex;
+    std::condition_variable mCancelCv;
+#endif
 };
 
 }  // namespace vibrator
