@@ -10,7 +10,10 @@ cc_binary {
         "-Wall",
         "-Werror",
         "-DLOG_TAG=\"android.hardware.vibrator.service.oplus\"",
-    ],
+    ] + select(soong_config_variable("OPLUS_LINEAGE_VIBRATOR_HAL", "RICHTAP_V4_EFFECTS"), {
+        true: ["-DUSE_RICHTAP_V4_EFFECTS"],
+        default: [],
+    }),
     relative_install_path: "hw",
     init_rc: ["android.hardware.vibrator.service.oplus-richtap.rc"],
     vintf_fragments: [
