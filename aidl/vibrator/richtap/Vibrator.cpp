@@ -30,6 +30,7 @@
 #define RICHTAP_EFFECT_QUICK_RISE 0x1006  // 20ms quick rise / pop
 #define RICHTAP_EFFECT_CLICK 0x1007       // 14ms crisp click
 #define RICHTAP_EFFECT_POP 0x1008         // 13ms crisp micro-detent / tick
+#define RICHTAP_EFFECT_MICRO_TICK 0x100a  // 10ms tight micro-tick
 #define COMPOSE_DELAY_MAX_MS 1000
 #define COMPOSE_SIZE_MAX 128
 
@@ -193,7 +194,7 @@ ndk::ScopedAStatus Vibrator::perform(Effect effect, EffectStrength es,
             isDoubleClick = true;
             break;
         case Effect::TICK:
-            effectId = RICHTAP_EFFECT_POP;
+            effectId = RICHTAP_EFFECT_MICRO_TICK;
             break;
         case Effect::THUD:
             effectId = RICHTAP_EFFECT_SLOW_RISE;
@@ -205,7 +206,7 @@ ndk::ScopedAStatus Vibrator::perform(Effect effect, EffectStrength es,
             effectId = RICHTAP_EFFECT_MAX_HEAVY;
             break;
         case Effect::TEXTURE_TICK:
-            effectId = RICHTAP_EFFECT_POP;
+            effectId = RICHTAP_EFFECT_MICRO_TICK;
             break;
         default:
             return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
@@ -234,9 +235,9 @@ ndk::ScopedAStatus Vibrator::perform(Effect effect, EffectStrength es,
     cancelComposition();
     uint8_t performAmp = 0xff;
     if (es == EffectStrength::LIGHT) {
-        performAmp = 145;
+        performAmp = 210;
     } else if (es == EffectStrength::MEDIUM) {
-        performAmp = 170;
+        performAmp = 235;
     }
     aac_vibra_setAmplitude(performAmp);
 
