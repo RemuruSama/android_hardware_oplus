@@ -7,7 +7,10 @@
 #define LOG_TAG "sensors.ssc_oplus"
 
 #include <V2_1/SubHal.h>
+#include <android-base/file.h>
 #include <android-base/logging.h>
+#include <android-base/properties.h>
+#include <android-base/strings.h>
 #include <android/hardware_buffer.h>
 #include <vndk/hardware_buffer.h>
 #include <dlfcn.h>
@@ -762,6 +765,32 @@ class BacklightReader {
     int mFd = -1;
 };
 
+
+bool isAlsCompensationEnabled() {
+    const std::string prop = android::base::GetProperty("persist.vendor.oplus.als_compensation", "");
+    if (prop == "false" || prop == "0") {
+        return false;
+    }
+    if (prop == "true" || prop == "1") {
+        return true;
+    }
+    static const bool kDefaultEnabled = []() {
+        std::string prj;
+        if (android::base::ReadFileToString("/proc/oplusVersion/prjName", &prj)) {
+            prj = android::base::Trim(prj);
+            // kStk2600Profile is calibrated for project 23683 (BOE AB727).
+            // Disable CWB leakage subtraction on project 23682 (Tianma ILI7838A)
+            // to prevent over-subtraction to 0.0 lux and 5 Hz SDM CWB teardown spam.
+            if (prj == "23682") {
+                LOG(INFO) << "Disabling CWB ALS compensation for project " << prj;
+                return false;
+            }
+        }
+        return true;
+    }();
+    return kDefaultEnabled;
+}
+
 class OplusSscSubHal : public ISensorsSubHal {
   public:
     explicit OplusSscSubHal(ISensorsSubHal* impl) : mImpl(impl) {
@@ -1051,6 +1080,10 @@ class OplusSscSubHal : public ISensorsSubHal {
 
   private:
     void setWorkerActive(bool active, bool pollNow) {
+        if (active && !isAlsCompensationEnabled()) {
+            active = false;
+            pollNow = false;
+        }
         bool needWake = false;
         {
             std::lock_guard<std::mutex> lock(mWorkerMutex);
@@ -1284,14 +1317,17 @@ class OplusSscSubHal : public ISensorsSubHal {
                 continue;
             }
 
-            bool cwbUnavailable = false;
-            const float compLux = samplePanelLeakLux(profile, &cwbUnavailable);
-            float netLux = std::max(0.0f, ev.u.data[0] - compLux);
-            if (cwbUnavailable && mHasLastValidNetLux) {
-                netLux = mLastValidNetLux;
-            } else if (!cwbUnavailable) {
-                mLastValidNetLux = netLux;
-                mHasLastValidNetLux = true;
+            float netLux = std::max(0.0f, ev.u.data[0]);
+            if (isAlsCompensationEnabled()) {
+                bool cwbUnavailable = false;
+                const float compLux = samplePanelLeakLux(profile, &cwbUnavailable);
+                netLux = std::max(0.0f, ev.u.data[0] - compLux);
+                if (cwbUnavailable && mHasLastValidNetLux) {
+                    netLux = mLastValidNetLux;
+                } else if (!cwbUnavailable) {
+                    mLastValidNetLux = netLux;
+                    mHasLastValidNetLux = true;
+                }
             }
 
             if (wiseEnabled) {
