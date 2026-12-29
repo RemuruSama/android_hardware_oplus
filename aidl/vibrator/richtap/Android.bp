@@ -30,7 +30,7 @@ cc_binary {
         "libbase",
         "libbinder_ndk",
         "libaacvibrator",
-        "android.hardware.vibrator-V2-ndk",
+        "android.hardware.vibrator-V4-ndk",
     ],
 }
 
