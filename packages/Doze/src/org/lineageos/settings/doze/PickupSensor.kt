@@ -76,7 +76,7 @@ class PickupSensor(
         private const val TAG = "PickupSensor"
         private const val DEBUG = false
 
-        private const val MIN_PULSE_INTERVAL_MS = 2500L
+        private const val MIN_PULSE_INTERVAL_MS = 1000L
         private const val WAKELOCK_TIMEOUT_MS = 300L
     }
 }
